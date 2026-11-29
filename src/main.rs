@@ -121,6 +121,52 @@ enum AudioOutput {
     Rodio(rodio::OutputStream),
 }
 
+/// A live output stream together with the description of how it was opened.
+/// The stream must stay alive for as long as its sink is used.
+struct AudioStream {
+    #[allow(dead_code)]
+    stream: AudioOutput,
+    description: String,
+    /// Endpoint the stream was opened on. Windows keeps an existing WASAPI
+    /// stream on its original device when the system default changes, so the
+    /// audio thread compares this with the current default.
+    #[cfg(windows)]
+    device_id: Option<String>,
+}
+
+/// ID of the current default playback endpoint. Polled instead of listening
+/// for `IMMNotificationClient` events: cpal already owns its COM setup and a
+/// once-per-second query is enough to follow the Windows device switcher.
+#[cfg(windows)]
+fn default_output_device_id() -> Option<String> {
+    use windows::Win32::Media::Audio::{
+        eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+    };
+
+    thread_local! {
+        static ENUMERATOR: Option<IMMDeviceEnumerator> = unsafe {
+            // cpal may already have initialized COM on this thread; a second
+            // apartment-threaded call returns S_FALSE and is harmless.
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()
+        };
+    }
+
+    ENUMERATOR.with(|enumerator| unsafe {
+        let device = enumerator
+            .as_ref()?
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .ok()?;
+        let id = device.GetId().ok()?;
+        let value = id.to_string().ok();
+        CoTaskMemFree(Some(id.0 as *const core::ffi::c_void));
+        value
+    })
+}
+
 #[cfg(windows)]
 struct MmcssGuard(isize);
 
@@ -191,7 +237,7 @@ where
 /// register the callback thread with MMCSS. A 100+ ms output buffer absorbs
 /// scheduler delays when the system is busy (opening a browser/app), which a
 /// decode-side prefetch buffer cannot cover.
-fn open_audio_output() -> Result<(rodio::Sink, AudioOutput, String), String> {
+fn open_audio_output() -> Result<(rodio::Sink, AudioStream), String> {
     use rodio::cpal;
     use rodio::cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
@@ -240,11 +286,115 @@ fn open_audio_output() -> Result<(rodio::Sink, AudioOutput, String), String> {
     stream
         .play()
         .map_err(|error| format!("启动音频输出流失败: {error}"))?;
+    #[cfg(windows)]
+    let device_id = default_output_device_id();
     Ok((
         sink,
-        AudioOutput::Custom(stream, mixer),
-        format!("custom buffer={buffer_size:?} rate={sample_rate}"),
+        AudioStream {
+            stream: AudioOutput::Custom(stream, mixer),
+            description: format!("custom buffer={buffer_size:?} rate={sample_rate}"),
+            #[cfg(windows)]
+            device_id,
+        },
     ))
+}
+
+/// Open the custom buffered output, falling back to rodio's default stream
+/// when the device rejects the explicit configuration.
+fn open_output_with_fallback() -> Result<(rodio::Sink, AudioStream), String> {
+    match open_audio_output() {
+        Ok(output) => Ok(output),
+        Err(error) => {
+            crate::logger::log(
+                "warn",
+                "audio",
+                &format!("custom output failed: {error}; falling back to rodio default"),
+            );
+            let (stream, handle) = rodio::OutputStream::try_default()
+                .map_err(|_| "无法打开系统音频输出".to_string())?;
+            let sink =
+                rodio::Sink::try_new(&handle).map_err(|_| "无法初始化音频播放器".to_string())?;
+            #[cfg(windows)]
+            let device_id = default_output_device_id();
+            Ok((
+                sink,
+                AudioStream {
+                    stream: AudioOutput::Rodio(stream),
+                    description: "rodio default".to_string(),
+                    #[cfg(windows)]
+                    device_id,
+                },
+            ))
+        }
+    }
+}
+
+/// Result of feeding a decoded file into a sink.
+struct SourceLoad {
+    /// Position playback actually starts at, after clamping the resume point.
+    position: f32,
+    /// Duration reported by the decoder, when the container knows it.
+    duration: Option<f32>,
+}
+
+/// Decode `path` into `sink`, seeking to `resume_at` when the decoded stream is
+/// long enough. The sink is left paused; the caller decides whether to play.
+/// `allow_near_end` keeps an output-device switch seamless in the last seconds
+/// of a track, where the regular restore path prefers replaying from the start.
+fn load_into_sink(
+    sink: &rodio::Sink,
+    path: &std::path::Path,
+    resume_at: f32,
+    allow_near_end: bool,
+) -> Result<SourceLoad, String> {
+    let file = std::fs::File::open(path).map_err(|error| format!("音频文件打开失败: {error}"))?;
+    let decoder = rodio::Decoder::new(std::io::BufReader::new(file))
+        .map_err(|error| format!("音频解码失败: {error}"))?;
+    // The metadata duration can describe the full song even when the CDN
+    // returns a 30 s VIP/copyright preview. Seeking past the decoded stream
+    // makes the sink end at once, and the auto-next timer then starts a
+    // different song. Clamp against the real decoded duration.
+    let duration = rodio::Source::total_duration(&decoder).map(|value| value.as_secs_f32());
+    // With an unknown decoded length, do not seek: the stream may be a short
+    // preview and would auto-next.
+    let margin = if allow_near_end { 0.25 } else { 3.0 };
+    let resume_from =
+        if resume_at > 0.5 && duration.is_some_and(|duration| resume_at + margin < duration) {
+            resume_at
+        } else {
+            0.0
+        };
+    if resume_at > 0.5 && resume_from == 0.0 {
+        logger::log(
+            "info",
+            "audio",
+            &format!(
+                "resume clamped requested={resume_at:.1}s decoded={:.1}s",
+                duration.unwrap_or(0.0)
+            ),
+        );
+    }
+    let want_resume = resume_from > 0.5;
+    // Avoid decoding a full second at 0.0s when we are about to resume at a
+    // later position.
+    let prefill = if want_resume { 0.1 } else { 1.0 };
+    sink.append(audio_buffer::PrefetchSource::new_with_prefill(
+        decoder, prefill,
+    ));
+    // Keep the callback from consuming 0.0s samples before the seek applies.
+    sink.pause();
+    let position = if want_resume {
+        match sink.try_seek(Duration::from_secs_f32(resume_from)) {
+            Ok(()) => resume_from,
+            Err(error) => {
+                logger::log("warn", "audio", &format!("resume seek failed: {error:?}"));
+                0.0
+            }
+        }
+    } else {
+        0.0
+    };
+    Ok(SourceLoad { position, duration })
 }
 
 fn spawn_audio() -> AudioHandle {
@@ -263,30 +413,17 @@ fn spawn_audio() -> AudioHandle {
                 state.playing = false;
             }
         };
-        let (sink, _output, output_description) = match open_audio_output() {
+        let (sink, output) = match open_output_with_fallback() {
             Ok(output) => output,
-            Err(error) => {
-                crate::logger::log(
-                    "warn",
-                    "audio",
-                    &format!("custom output failed: {error}; falling back to rodio default"),
-                );
-                let Ok((stream, handle)) = rodio::OutputStream::try_default() else {
-                    fail("无法打开系统音频输出");
-                    return;
-                };
-                let Ok(sink) = rodio::Sink::try_new(&handle) else {
-                    fail("无法初始化音频播放器");
-                    return;
-                };
-                (
-                    sink,
-                    AudioOutput::Rodio(stream),
-                    "rodio default".to_string(),
-                )
+            Err(message) => {
+                fail(&message);
+                return;
             }
         };
-        crate::logger::log("info", "audio", &format!("output {output_description}"));
+        // Only the Windows device watcher replaces the output at runtime.
+        #[cfg(windows)]
+        let (mut sink, mut output) = (sink, output);
+        crate::logger::log("info", "audio", &format!("output {}", output.description));
         sink.set_volume(0.7);
         logger::log(
             "info",
@@ -310,6 +447,10 @@ fn spawn_audio() -> AudioHandle {
         // position. A 0.2 s underrun shows up as the position advancing less
         // than the elapsed wall time.
         let mut probe: Option<(Instant, f32)> = None;
+        // Windows default endpoint is polled rather than subscribed to; this
+        // keeps a device switch responsive without waking up too often.
+        #[cfg(windows)]
+        let mut next_output_check = Instant::now();
         loop {
             match rx.recv_timeout(Duration::from_millis(120)) {
                 Ok(AudioCmd::Load {
@@ -335,76 +476,8 @@ fn spawn_audio() -> AudioHandle {
                             resume_at = value;
                         }
                     }
-                    let file = match std::fs::File::open(&path) {
-                        Ok(file) => file,
-                        Err(error) => {
-                            if let Ok(mut state) = snap.lock() {
-                                state.position = 0.0;
-                                state.duration = 0.0;
-                                state.loaded = false;
-                                state.playing = false;
-                                state.ended = false;
-                                state.error = Some(format!("音频文件打开失败: {error}"));
-                                state.token = token;
-                            }
-                            pending_delete.push(path);
-                            current_token = token;
-                            continue;
-                        }
-                    };
-                    match rodio::Decoder::new(std::io::BufReader::new(file)) {
-                        Ok(decoder) => {
-                            // The metadata duration can describe the full song even
-                            // when the CDN returns a 30 s VIP/copyright preview.
-                            // Seeking past the decoded stream makes the sink end at
-                            // once, and the auto-next timer then starts a different
-                            // song. Clamp against the real decoded duration.
-                            let real_duration = rodio::Source::total_duration(&decoder)
-                                .map(|value| value.as_secs_f32());
-                            // With an unknown decoded length, do not seek: the
-                            // stream may be a short preview and would auto-next.
-                            let resume_from = if resume_at > 0.5
-                                && real_duration.is_some_and(|duration| resume_at + 3.0 < duration)
-                            {
-                                resume_at
-                            } else {
-                                0.0
-                            };
-                            if resume_at > 0.5 && resume_from == 0.0 {
-                                logger::log(
-                                    "info",
-                                    "audio",
-                                    &format!(
-                                        "resume clamped requested={resume_at:.1}s decoded={:.1}s",
-                                        real_duration.unwrap_or(0.0)
-                                    ),
-                                );
-                            }
-                            let want_resume = resume_from > 0.5;
-                            // Avoid decoding a full second at 0.0s when we are
-                            // about to resume at a later position.
-                            let prefill = if want_resume { 0.1 } else { 1.0 };
-                            sink.append(audio_buffer::PrefetchSource::new_with_prefill(
-                                decoder, prefill,
-                            ));
-                            // Keep the callback from consuming 0.0s samples
-                            // before the resume seek takes effect.
-                            sink.pause();
-                            let resumed = if want_resume {
-                                match sink.try_seek(Duration::from_secs_f32(resume_from)) {
-                                    Ok(()) => true,
-                                    Err(error) => {
-                                        logger::log(
-                                            "warn",
-                                            "audio",
-                                            &format!("resume seek failed: {error:?}"),
-                                        );
-                                        false
-                                    }
-                                }
-                            } else {
-                                false
-                            };
+                    match load_into_sink(&sink, &path, resume_at, false) {
+                        Ok(source) => {
                             if autoplay {
                                 sink.play();
                             } else {
@@ -412,11 +485,11 @@ fn spawn_audio() -> AudioHandle {
                             }
                             loaded = true;
                             current_token = token;
-                            decoded_duration = real_duration;
+                            decoded_duration = source.duration;
                             current_path = Some(path);
                             if let Ok(mut state) = snap.lock() {
-                                state.position = if resumed { resume_from } else { 0.0 };
-                                state.duration = real_duration.unwrap_or(0.0);
+                                state.position = source.position;
+                                state.duration = source.duration.unwrap_or(0.0);
                                 state.loaded = true;
                                 state.playing = autoplay;
                                 state.ended = false;
@@ -428,7 +501,7 @@ fn spawn_audio() -> AudioHandle {
                             if let Ok(mut state) = snap.lock() {
                                 state.position = 0.0;
                                 state.duration = 0.0;
-                                state.error = Some(format!("音频解码失败: {error}"));
+                                state.error = Some(error);
                                 state.ended = false;
                                 state.playing = false;
                                 state.loaded = false;
@@ -507,6 +580,81 @@ fn spawn_audio() -> AudioHandle {
                 }
             }
             let now = Instant::now();
+            // Windows keeps an existing WASAPI stream on its original endpoint
+            // when the system default changes. Follow the new default by
+            // rebuilding the output and resuming the current track there.
+            #[cfg(windows)]
+            if now >= next_output_check {
+                next_output_check = now + Duration::from_millis(750);
+                if let Some(device_id) = default_output_device_id() {
+                    if output.device_id.as_deref() != Some(device_id.as_str()) {
+                        let position = sink.get_pos().as_secs_f32();
+                        let volume = sink.volume();
+                        let was_playing = loaded && !sink.is_paused() && !sink.empty();
+                        let reload_path = if loaded { current_path.clone() } else { None };
+                        match open_output_with_fallback() {
+                            Ok((new_sink, new_output)) => {
+                                logger::log(
+                                    "info",
+                                    "audio",
+                                    &format!(
+                                        "default output changed; reopened {}",
+                                        new_output.description
+                                    ),
+                                );
+                                new_sink.set_volume(volume);
+                                if let Some(path) = reload_path {
+                                    match load_into_sink(&new_sink, &path, position, true) {
+                                        Ok(source) => {
+                                            if was_playing {
+                                                new_sink.play();
+                                            } else {
+                                                new_sink.pause();
+                                            }
+                                            decoded_duration = source.duration;
+                                            if let Ok(mut state) = snap.lock() {
+                                                state.position = source.position;
+                                                state.duration = source.duration.unwrap_or(0.0);
+                                                state.playing = was_playing;
+                                                state.error = None;
+                                            }
+                                        }
+                                        Err(error) => {
+                                            logger::log(
+                                                "warn",
+                                                "audio",
+                                                &format!("resuming on new output failed: {error}"),
+                                            );
+                                            loaded = false;
+                                            if let Ok(mut state) = snap.lock() {
+                                                state.loaded = false;
+                                                state.playing = false;
+                                                state.error = Some(error);
+                                            }
+                                        }
+                                    }
+                                }
+                                sink = new_sink;
+                                output = new_output;
+                                probe = None;
+                            }
+                            Err(error) => {
+                                logger::log(
+                                    "warn",
+                                    "audio",
+                                    &format!(
+                                        "reopening output after default change failed: {error}"
+                                    ),
+                                );
+                                // Do not retry every poll while no usable
+                                // device exists; the backoff picks it up once
+                                // the device or default is available again.
+                                next_output_check = now + Duration::from_secs(5);
+                            }
+                        }
+                    }
+                }
+            }
             let position = sink.get_pos().as_secs_f32();
             let playing = loaded && !sink.empty() && !sink.is_paused();
             let ended = loaded && sink.empty();
