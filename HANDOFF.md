@@ -67,8 +67,7 @@
 - 只有积累到值得发布时才提升 `Cargo.toml` 版本：把 `CHANGELOG.md` 的 `Unreleased` 改成新版本号段，push `main`，再推送 `vX.Y.Z-slint` tag。
 - push tag：同样先格式检查、测试、构建；校验 tag 与 `Cargo.toml` 版本一致后，自动发布 prerelease，资产使用干净的 `Decro.Slint_<version>_portable_x64.zip`，并附带 `sha256.txt`。
 - Actions 使用 Windows MSVC + 静态 CRT。
-- Git 凭据由 OpenChamber 官方集成提供：`credential.https://github.com.helper = !/home/cloud/.config/openchamber/bin/git-credential-openchamber`；不再使用 `/tmp/opencode/bin/gh`，该二进制已删除。
-- GitHub API/PR/Issue 优先走 OpenChamber 的 GitHub 集成（`github-auth.json` + `/api/source-control/github/*`）；发布由 Actions 完成，无 release API 也不需要 gh。
+- Git 凭据由 OpenChamber 官方集成提供：`credential.https://github.com.helper = !/home/cloud/.config/openchamber/bin/git-credential-openchamber`。
 
 ## 当前待办/风险
 
