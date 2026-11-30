@@ -177,16 +177,13 @@ mod imp {
     }
 
     pub fn install_window_hook() {
-        // winit creates the native window on the first event loop iteration,
-        // after show() returns, so install the subclass from the loop rather
-        // than synchronously.
-        if let Err(error) = slint::invoke_from_event_loop(install_taskbar_subclass_when_ready) {
-            crate::logger::log(
-                "warn",
-                "media",
-                &format!("taskbar hook scheduling failed: {error}"),
-            );
-        }
+        // The native window is created on the first event loop pass, after
+        // run() is called, so retry from the UI thread instead of looking it
+        // up synchronously.
+        slint::Timer::single_shot(
+            Duration::from_millis(50),
+            install_taskbar_subclass_when_ready,
+        );
     }
 
     fn install_taskbar_subclass_when_ready() {
