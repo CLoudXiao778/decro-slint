@@ -5853,6 +5853,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    // The window has to exist before the taskbar subclass can be installed,
+    // and the subclass has to be in place before the event loop dispatches
+    // TaskbarButtonCreated.
+    ui.show()?;
+    media::install_window_hook();
     let result = ui.run();
     let position = current_position(&audio, &player, &generation);
     save_player(&player, position);

@@ -23,7 +23,7 @@ Decro 的 Slint 原生 UI 便携版。界面按既有 Tauri 版重绘：自定�
 - 资料库支持新建歌单、通过歌单 ID/链接添加歌单
 - 上次播放队列/曲目/进度恢复（最多 500 首上下文，5 秒周期保存，原子写入），音量持久化
 - Windows 系统媒体控件（SMTC）：媒体键、系统媒体浮层、任务栏封面/播放状态与播放进度/时长，支持系统浮层拖动进度（seek）
-- 任务栏缩略图：上一首/播放暂停/下一首按钮，任务栏播放进度（播放/暂停/停止状态）
+- 任务栏缩略图：上一首/播放暂停/下一首按钮，任务栏播放进度（播放/暂停/停止状态）；等待系统 `TaskbarButtonCreated` 注册，Explorer 重启后自动恢复
 - 音频：15 秒预解码缓冲 + 约 120ms 输出缓冲 / MMCSS 音频线程；播放期间跳过工作集裁剪，减少高负载下的偶发卡顿；提供 prefetch underrun / playback gap 诊断日志
 - 日志：每次启动生成 `data/logs/logYYYYMMDDHHMMSSmmm.log`，保留最近 50 个；启动记录 build、系统信息、音频设备格式/缓冲/MMCSS 状态
 - 内存诊断日志与最小化工作集回收（startup / periodic / minimize / restored）；最小化时跳过非必要 UI 更新

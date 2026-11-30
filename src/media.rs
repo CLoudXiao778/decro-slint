@@ -29,6 +29,13 @@ pub fn start() {
     imp::start();
 }
 
+/// Install the taskbar message hook. Must run on the UI thread after the
+/// window has been shown; `start()` stays early so metadata updates produced
+/// during initialization are not lost.
+pub fn install_window_hook() {
+    imp::install_window_hook();
+}
+
 pub fn update_track(title: &str, artist: &str, album: &str, cover: Option<&Path>) {
     imp::update_track(title, artist, album, cover);
 }
@@ -67,6 +74,7 @@ mod imp {
     use super::*;
 
     pub fn start() {}
+    pub fn install_window_hook() {}
     pub fn update_track(_: &str, _: &str, _: &str, _: Option<&Path>) {}
     pub fn update_playback(_: bool) {}
     pub fn update_position(_: f32, _: f32) {}
@@ -112,8 +120,8 @@ mod imp {
         THUMBBUTTON, THUMBBUTTONMASK,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateIconIndirect, DestroyIcon, FindWindowW, GetWindowThreadProcessId, HICON, ICONINFO,
-        WM_COMMAND,
+        CreateIconIndirect, DestroyIcon, FindWindowW, GetWindowThreadProcessId,
+        RegisterWindowMessageW, HICON, ICONINFO, WM_COMMAND,
     };
 
     enum MediaUpdate {
@@ -132,20 +140,30 @@ mod imp {
     }
 
     enum TaskbarUpdate {
+        /// The taskbar button was (re)created, e.g. after Explorer restarted.
+        Recreate,
         Track,
         Playback(bool),
-        Position { position: f32, duration: f32 },
+        Position {
+            position: f32,
+            duration: f32,
+        },
         Clear,
     }
 
     static TX: OnceLock<Mutex<Sender<MediaUpdate>>> = OnceLock::new();
     static TASKBAR_TX: OnceLock<Mutex<Sender<TaskbarUpdate>>> = OnceLock::new();
     static STARTED: OnceLock<()> = OnceLock::new();
+    static TASKBAR_BUTTON_CREATED: OnceLock<u32> = OnceLock::new();
 
+    /// Starts the SMTC and taskbar worker threads. Metadata updates sent from
+    /// here on are queued until each worker finds the window.
     pub fn start() {
         if STARTED.set(()).is_err() {
             return;
         }
+        let message = unsafe { RegisterWindowMessageW(w!("TaskbarButtonCreated")) };
+        let _ = TASKBAR_BUTTON_CREATED.set(message);
         let (tx, rx) = mpsc::channel::<MediaUpdate>();
         let _ = TX.set(Mutex::new(tx));
         let _ = std::thread::Builder::new()
@@ -156,6 +174,10 @@ mod imp {
         let _ = std::thread::Builder::new()
             .name("decro-taskbar".into())
             .spawn(move || taskbar_worker(taskbar_rx));
+    }
+
+    pub fn install_window_hook() {
+        install_taskbar_subclass();
     }
 
     fn send_taskbar(update: TaskbarUpdate) {
@@ -207,20 +229,39 @@ mod imp {
         send_taskbar(TaskbarUpdate::Clear);
     }
 
+    fn find_window_now() -> Option<HWND> {
+        let hwnd = unsafe { FindWindowW(PCWSTR::null(), w!("Decro")) }.ok()?;
+        // FindWindowW searches every process; a second instance (or any
+        // window titled "Decro") must not be mistaken for ours.
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        (pid == std::process::id()).then_some(hwnd)
+    }
+
     fn find_window() -> Option<HWND> {
         for _ in 0..300 {
-            if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR::null(), w!("Decro")) } {
-                // FindWindowW searches every process; a second instance (or
-                // any window titled "Decro") must not be mistaken for ours.
-                let mut pid = 0u32;
-                unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-                if pid == std::process::id() {
-                    return Some(hwnd);
-                }
+            if let Some(hwnd) = find_window_now() {
+                return Some(hwnd);
             }
             std::thread::sleep(Duration::from_millis(100));
         }
         None
+    }
+
+    /// Must run on the thread that owns the window, after `ui.show()` created
+    /// the native window and before the event loop dispatches
+    /// `TaskbarButtonCreated`.
+    fn install_taskbar_subclass() {
+        let Some(hwnd) = find_window_now() else {
+            crate::logger::log("warn", "media", "taskbar window not found for subclass");
+            return;
+        };
+        let installed = unsafe { SetWindowSubclass(hwnd, Some(taskbar_subclass_proc), 0xDEC0, 0) };
+        if installed.as_bool() {
+            crate::logger::log("info", "media", "taskbar subclass installed");
+        } else {
+            crate::logger::log("warn", "media", "taskbar subclass install failed");
+        }
     }
 
     struct Taskbar {
@@ -245,43 +286,6 @@ mod imp {
             let next_icon = make_taskbar_icon(TaskbarIcon::Next)?;
             let play_icon = make_taskbar_icon(TaskbarIcon::Play)?;
             let pause_icon = make_taskbar_icon(TaskbarIcon::Pause)?;
-            let mut buttons = [
-                taskbar_button(1, prev_icon, "上一首"),
-                taskbar_button(2, play_icon, "播放 / 暂停"),
-                taskbar_button(3, next_icon, "下一首"),
-            ];
-            // The taskbar button may not exist during the first frames after
-            // window creation; retry briefly before giving up.
-            let mut added = false;
-            for _ in 0..50 {
-                if unsafe { list.ThumbBarAddButtons(hwnd, &mut buttons) }.is_ok() {
-                    added = true;
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            if !added {
-                crate::logger::log("warn", "media", "taskbar thumb buttons were not added");
-            }
-            // Subclassing is only supported on the thread that owns the
-            // window, so hop back to the UI thread instead of calling
-            // SetWindowSubclass from this worker.
-            let raw_hwnd = hwnd.0 as usize;
-            let posted = slint::invoke_from_event_loop(move || {
-                let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
-                let installed =
-                    unsafe { SetWindowSubclass(hwnd, Some(taskbar_subclass_proc), 0xDEC0, 0) };
-                if !installed.as_bool() {
-                    crate::logger::log("warn", "media", "taskbar subclass install failed");
-                }
-            });
-            if posted.is_err() {
-                crate::logger::log(
-                    "warn",
-                    "media",
-                    "taskbar subclass install could not reach the UI thread",
-                );
-            }
             Some(Self {
                 list,
                 hwnd,
@@ -292,6 +296,28 @@ mod imp {
                 playing: false,
                 has_track: false,
             })
+        }
+
+        /// Add the three transport buttons. Called after the taskbar button
+        /// exists (`TaskbarButtonCreated`), never before.
+        fn add_buttons(&mut self) -> bool {
+            let mut buttons = [
+                taskbar_button(1, self.prev_icon, "上一首"),
+                taskbar_button(2, self.play_icon, "播放 / 暂停"),
+                taskbar_button(3, self.next_icon, "下一首"),
+            ];
+            if unsafe { self.list.ThumbBarAddButtons(self.hwnd, &mut buttons) }.is_ok() {
+                return true;
+            }
+            // The toolbar can already exist when a fallback registration beat
+            // the button-created message; UpdateButtons confirms that case.
+            let mut probe = [THUMBBUTTON {
+                dwMask: THB_FLAGS,
+                iId: 1,
+                dwFlags: THBF_ENABLED,
+                ..Default::default()
+            }];
+            unsafe { self.list.ThumbBarUpdateButtons(self.hwnd, &mut probe) }.is_ok()
         }
 
         fn set_playback(&mut self, playing: bool) {
@@ -511,6 +537,10 @@ mod imp {
         _id: usize,
         _data: usize,
     ) -> LRESULT {
+        if message != 0 && Some(message) == TASKBAR_BUTTON_CREATED.get().copied() {
+            send_taskbar(TaskbarUpdate::Recreate);
+            return LRESULT(0);
+        }
         if message == WM_COMMAND {
             let id = (wparam.0 & 0xffff) as u32;
             let code = ((wparam.0 >> 16) & 0xffff) as u32;
@@ -529,6 +559,39 @@ mod imp {
         unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
     }
 
+    fn try_register(taskbar: &mut Taskbar, registered: &mut bool, attempts: &mut u32) {
+        if taskbar.add_buttons() {
+            if !*registered {
+                crate::logger::log("info", "media", "taskbar thumb buttons registered");
+            }
+            *registered = true;
+            return;
+        }
+        *attempts += 1;
+        if *attempts == 1 {
+            crate::logger::log(
+                "warn",
+                "media",
+                "taskbar thumb buttons not ready; will retry",
+            );
+        }
+    }
+
+    fn replay_taskbar(
+        taskbar: &mut Taskbar,
+        has_track: bool,
+        playing: bool,
+        position: Option<(f32, f32)>,
+    ) {
+        if has_track {
+            taskbar.set_track();
+            if let Some((position, duration)) = position {
+                taskbar.set_position(position, duration);
+            }
+        }
+        taskbar.set_playback(playing);
+    }
+
     fn taskbar_worker(rx: mpsc::Receiver<TaskbarUpdate>) {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -541,17 +604,66 @@ mod imp {
         if taskbar.is_none() {
             crate::logger::log("warn", "media", "taskbar buttons unavailable");
         }
-        while let Ok(update) = rx.recv() {
-            let Some(taskbar) = &mut taskbar else {
-                continue;
-            };
-            match update {
-                TaskbarUpdate::Track => taskbar.set_track(),
-                TaskbarUpdate::Playback(playing) => taskbar.set_playback(playing),
-                TaskbarUpdate::Position { position, duration } => {
-                    taskbar.set_position(position, duration)
+        let mut registered = false;
+        let mut attempts = 0u32;
+        let mut playing = false;
+        let mut has_track = false;
+        let mut position: Option<(f32, f32)> = None;
+        loop {
+            match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(TaskbarUpdate::Recreate) => {
+                    // Explorer recreates the taskbar button without recreating
+                    // the window; the old ITaskbarList3 proxy may be stale, so
+                    // start over with a fresh list and re-add the buttons.
+                    taskbar = Taskbar::new(hwnd);
+                    registered = false;
+                    attempts = 0;
+                    if let Some(taskbar) = &mut taskbar {
+                        try_register(taskbar, &mut registered, &mut attempts);
+                        if registered {
+                            replay_taskbar(taskbar, has_track, playing, position);
+                        }
+                    }
                 }
-                TaskbarUpdate::Clear => taskbar.clear(),
+                Ok(update) => {
+                    match &update {
+                        TaskbarUpdate::Track => has_track = true,
+                        TaskbarUpdate::Playback(value) => playing = *value,
+                        TaskbarUpdate::Position {
+                            position: value,
+                            duration,
+                        } => position = Some((*value, *duration)),
+                        TaskbarUpdate::Clear => {
+                            has_track = false;
+                            position = None;
+                        }
+                        TaskbarUpdate::Recreate => {}
+                    }
+                    if let Some(taskbar) = &mut taskbar {
+                        match update {
+                            TaskbarUpdate::Track => taskbar.set_track(),
+                            TaskbarUpdate::Playback(playing) => taskbar.set_playback(playing),
+                            TaskbarUpdate::Position { position, duration } => {
+                                taskbar.set_position(position, duration)
+                            }
+                            TaskbarUpdate::Clear => taskbar.clear(),
+                            TaskbarUpdate::Recreate => {}
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // Fallback for a missed initial TaskbarButtonCreated (for
+                    // example when the subclass was installed too late).
+                    if !registered {
+                        if let Some(taskbar) = &mut taskbar {
+                            try_register(taskbar, &mut registered, &mut attempts);
+                            if registered {
+                                replay_taskbar(taskbar, has_track, playing, position);
+                            }
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
     }
