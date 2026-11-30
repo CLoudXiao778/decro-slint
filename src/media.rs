@@ -177,7 +177,33 @@ mod imp {
     }
 
     pub fn install_window_hook() {
-        install_taskbar_subclass();
+        // winit creates the native window on the first event loop iteration,
+        // after show() returns, so install the subclass from the loop rather
+        // than synchronously.
+        if let Err(error) = slint::invoke_from_event_loop(install_taskbar_subclass_when_ready) {
+            crate::logger::log(
+                "warn",
+                "media",
+                &format!("taskbar hook scheduling failed: {error}"),
+            );
+        }
+    }
+
+    fn install_taskbar_subclass_when_ready() {
+        let Some(hwnd) = find_window_now() else {
+            // The window adapter may still be waiting for its first pass.
+            slint::Timer::single_shot(
+                Duration::from_millis(100),
+                install_taskbar_subclass_when_ready,
+            );
+            return;
+        };
+        let installed = unsafe { SetWindowSubclass(hwnd, Some(taskbar_subclass_proc), 0xDEC0, 0) };
+        if installed.as_bool() {
+            crate::logger::log("info", "media", "taskbar subclass installed");
+        } else {
+            crate::logger::log("warn", "media", "taskbar subclass install failed");
+        }
     }
 
     fn send_taskbar(update: TaskbarUpdate) {
@@ -246,22 +272,6 @@ mod imp {
             std::thread::sleep(Duration::from_millis(100));
         }
         None
-    }
-
-    /// Must run on the thread that owns the window, after `ui.show()` created
-    /// the native window and before the event loop dispatches
-    /// `TaskbarButtonCreated`.
-    fn install_taskbar_subclass() {
-        let Some(hwnd) = find_window_now() else {
-            crate::logger::log("warn", "media", "taskbar window not found for subclass");
-            return;
-        };
-        let installed = unsafe { SetWindowSubclass(hwnd, Some(taskbar_subclass_proc), 0xDEC0, 0) };
-        if installed.as_bool() {
-            crate::logger::log("info", "media", "taskbar subclass installed");
-        } else {
-            crate::logger::log("warn", "media", "taskbar subclass install failed");
-        }
     }
 
     struct Taskbar {
@@ -545,6 +555,7 @@ mod imp {
             let id = (wparam.0 & 0xffff) as u32;
             let code = ((wparam.0 >> 16) & 0xffff) as u32;
             if code == THBN_CLICKED {
+                crate::logger::log("info", "media", &format!("taskbar button clicked id={id}"));
                 let command = match id {
                     1 => Some(CMD_PREVIOUS),
                     2 => Some(CMD_TOGGLE),
@@ -610,7 +621,7 @@ mod imp {
         let mut has_track = false;
         let mut position: Option<(f32, f32)> = None;
         loop {
-            match rx.recv_timeout(Duration::from_secs(2)) {
+            match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(TaskbarUpdate::Recreate) => {
                     // Explorer recreates the taskbar button without recreating
                     // the window; the old ITaskbarList3 proxy may be stale, so
