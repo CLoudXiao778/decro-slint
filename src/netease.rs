@@ -222,11 +222,11 @@ async fn get_json(state: &AppState, path: &str, query: &[(&str, String)]) -> Res
     }
     let json: Value =
         serde_json::from_slice(&bytes).map_err(|e| format!("网易云响应格式异常: {e}"))?;
-    check_code(&json)?;
+    check_code(&json, path)?;
     Ok(json)
 }
 
-fn check_code(json: &Value) -> Result<(), String> {
+fn check_code(json: &Value, path: &str) -> Result<(), String> {
     let Some(code) = json.get("code").and_then(Value::as_i64) else {
         return Ok(());
     };
@@ -239,6 +239,13 @@ fn check_code(json: &Value) -> Result<(), String> {
         .and_then(Value::as_str)
         .filter(|message| !message.is_empty())
         .unwrap_or("网易云拒绝了这次请求，请稍后重试");
+    if code == 301 {
+        crate::logger::log(
+            "warn",
+            "auth",
+            &format!("need login path={path} code=301 message={message}"),
+        );
+    }
     Err(format!("网易云：{message}（{code}）"))
 }
 

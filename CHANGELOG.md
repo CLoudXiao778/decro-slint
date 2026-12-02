@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- 登录态维护：启动后（距上次续期超过 24 小时）和运行中每 24 小时调用 `login/token/refresh` 续期；每 15 分钟及窗口恢复时做一次轻量 account 校验。网络错误保留当前会话，只有 `bizCode=504`/301 才视为失效；`bizCode=400` 只记录日志，不再被误判为登出
+- 修复 C 库 `ne_login_refresh` 的请求口径：注释写的是 `CallWeapi`，实现却用了 `ne_create_weapi`，会把 `os=pc` 覆盖成 `os=ios` 并触发 `bizCode=400`，导致续期看似成功但实际未生效
+- 登录诊断：`auth` 日志记录 Cookie 名称/长度、account 结果、301 端点、续期 `code`/`bizCode` 和保存失败；设置页新增“复制登录诊断”（脱敏，不含 Cookie 值）
+- Cookie 持久化加进程级保存锁，避免首页并行请求同时写 DPAPI 时互相截断/覆盖；`MUSIC_R_U` 也视为有效登录凭证
 - 任务栏缩略图控件改为等到 `TaskbarButtonCreated` 后再注册，并监听该消息：Explorer 重启后自动重建 `ITaskbarList3` 并重新添加上一首/播放暂停/下一首按钮；窗口子类改在事件循环中等待原生窗口就绪后安装，按钮点击会写入 `taskbar button clicked id=` 日志
 - Windows 切换系统默认播放设备后自动跟随：轮询默认输出端点 ID，变化时重建音频输出流，并在新设备上恢复当前曲目的播放位置、暂停状态和音量（切换发生在曲尾 3 秒内也不再从头重播）
 - 审查修复：inflate 解压达到上限时的堆越界读；seek 到 EOF 的解码死循环；seek 失败后无限静音；畸形歌词时间戳导致 `Duration` panic；搜索被导航取消后卡在“正在搜索…”；歌词分类清空歌曲结果；浅色主题 dock 图标不可见

@@ -150,6 +150,26 @@ pub fn log(level: &str, target: &str, message: &str) {
     eprintln!("[decro][{level}][{target}] {clean}");
 }
 
+/// Return the last `max_lines` lines of the current log that contain any of
+/// `needles`. Used by the redacted login-diagnostics copy action.
+pub fn tail_matching(max_lines: usize, needles: &[&str]) -> Vec<String> {
+    let Some(logger) = LOGGER.get() else {
+        return Vec::new();
+    };
+    let Ok(text) = fs::read_to_string(&logger.path) else {
+        return Vec::new();
+    };
+    let mut lines = text
+        .lines()
+        .filter(|line| needles.iter().any(|needle| line.contains(*needle)))
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>();
+    if lines.len() > max_lines {
+        lines = lines.split_off(lines.len() - max_lines);
+    }
+    lines
+}
+
 pub fn open_folder() -> Result<(), String> {
     let Some(logger) = LOGGER.get() else {
         return Err("日志尚未初始化".to_string());

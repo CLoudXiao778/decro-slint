@@ -2895,6 +2895,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
         std::mem::forget(cookie_timer);
     }
+    // Login heartbeat: a light account check every 15 minutes, plus a token
+    // refresh at most once per 24h.
+    {
+        let state = state.clone();
+        let runtime = runtime.clone();
+        let session_timer = Timer::default();
+        session_timer.start(
+            TimerMode::Repeated,
+            Duration::from_secs(15 * 60),
+            move || {
+                let state = state.clone();
+                runtime.spawn(async move {
+                    auth::maintain_session(&state).await;
+                });
+            },
+        );
+        std::mem::forget(session_timer);
+    }
 
     ui.set_volume(snapshot.volume);
     ui.set_quality(snapshot.quality.clone().into());
@@ -2934,6 +2952,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_log_level(log_level.into());
     {
         let weak = weak.clone();
+        let state = state.clone();
+        let runtime = runtime.clone();
         let restore_timer = Timer::default();
         restore_timer.start(TimerMode::Repeated, Duration::from_millis(50), move || {
             let ui = weak.upgrade();
@@ -2957,6 +2977,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ui.set_repaint_nudge(!ui.get_repaint_nudge());
                 }
                 memory::log_stats("restored", "info");
+                // A laptop may wake up with an expired token; check once on
+                // restore instead of waiting for the 15-minute heartbeat.
+                let state = state.clone();
+                runtime.spawn(async move {
+                    auth::maintain_session(&state).await;
+                });
             }
         });
         std::mem::forget(restore_timer);
@@ -5449,6 +5475,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.on_copy_login_diagnostics(move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            let copied = media::copy_text(&auth::diagnostic_text(&state));
+            set_status_temp(
+                &ui,
+                if copied {
+                    "登录诊断已复制".to_string()
+                } else {
+                    "复制失败，请检查剪贴板".to_string()
+                },
+                Duration::from_millis(2200),
+            );
+        });
+    }
+
+    {
         let runtime = runtime.clone();
         let state = state.clone();
         let weak = weak.clone();
@@ -5829,6 +5875,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ui.set_account_id(account.user_id.into());
                         ui.set_account_initial(initial.into());
                     });
+                    // Extend MUSIC_U before the first authenticated page
+                    // loads, but at most once per 24h so repeated launches do
+                    // not hammer the refresh endpoint.
+                    let _ = auth::refresh_if_due(&state).await;
                     load_home(&task_runtime, state.clone(), weak.clone(), catalog.clone());
                     load_library(&task_runtime, state.clone(), weak.clone(), catalog);
                 }

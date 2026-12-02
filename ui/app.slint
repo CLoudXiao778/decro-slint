@@ -1168,6 +1168,7 @@ export component AppWindow inherits Window {
     callback set-cover-accent(bool);
     callback set-show-translation(bool);
     callback open-log-folder();
+    callback copy-login-diagnostics();
     callback open-player();
     callback close-player();
     callback toggle-queue();
@@ -2354,6 +2355,7 @@ export component AppWindow inherits Window {
                                             Text { text: root.data-dir; color: Theme.text-soft; font-size: 11px; overflow: elide; }
                                         }
                                         PillButton { label: "打开日志目录"; width: 120px; clicked => { root.open-log-folder(); } }
+                                        PillButton { label: "复制登录诊断"; width: 120px; clicked => { root.copy-login-diagnostics(); } }
                                     }
                                 }
 

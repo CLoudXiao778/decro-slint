@@ -50,6 +50,18 @@ struct NeResp {
     err: i32,
 }
 
+/// Result of `/weapi/login/token/refresh`. `biz_code` is NetEase's real
+/// success signal (201 success, 400 rejected, 504 expired); `code` can stay
+/// 200 even when `bizCode` is 400.
+#[derive(Clone, Debug)]
+pub struct RefreshReport {
+    pub http_status: i64,
+    pub code: i64,
+    pub biz_code: Option<i64>,
+    pub message: String,
+    pub cookies: String,
+}
+
 #[repr(C)]
 struct Jmap {
     _private: [u8; 0],
@@ -73,6 +85,7 @@ extern "C" {
 
     fn ne_song_url_v1(id: *const c_char, level: *const c_char) -> *mut NeResp;
     fn ne_song_like(track_id: *const c_char, like: *const c_char) -> *mut NeResp;
+    fn ne_login_refresh() -> *mut NeResp;
     fn ne_eapi(url: *const c_char, data: *const Jmap) -> *mut c_char;
     fn jmap_new() -> *mut Jmap;
     fn jmap_put(map: *mut Jmap, key: *const c_char, value: *const c_char);
@@ -168,6 +181,26 @@ pub fn cookie_header() -> String {
 fn note_set_cookies(value: &str) {
     if value.trim().is_empty() {
         return;
+    }
+    // Log names only: Set-Cookie values are password-equivalent. The names
+    // are enough to tell whether MUSIC_U / __csrf actually rotated.
+    let names = value
+        .lines()
+        .filter_map(|line| line.split('=').next())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<_>>();
+    if !names.is_empty() {
+        let important = names.iter().any(|name| {
+            ["MUSIC_U", "MUSIC_R_U", "MUSIC_A", "__csrf"]
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(*name))
+        });
+        crate::logger::log(
+            if important { "info" } else { "debug" },
+            "auth",
+            &format!("set-cookie names={} count={}", names.join(","), names.len()),
+        );
     }
     if let Ok(mut slot) = PENDING_SET_COOKIES.lock() {
         let entry = slot.get_or_insert_with(String::new);
@@ -435,6 +468,61 @@ pub fn qr_check(unikey: &str) -> Result<(i32, String), String> {
     }
 }
 
+fn value_i64(value: &Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+}
+
+/// Renew `MUSIC_U` through `/weapi/login/token/refresh`.
+///
+/// The C wrapper keeps the request cookie set verbatim (os=pc from
+/// ApplyRequestStrategy), matching the Go `LoginRefreshService`; see the
+/// comment in `vendor/libnetease/src/service/services.c`.
+pub fn login_refresh() -> Result<RefreshReport, String> {
+    init();
+    let resp = unsafe { ne_login_refresh() };
+    let (code, http_status, err, body) = unsafe { take_resp_full(resp)? };
+    if http_status == 0 && !err.is_empty() {
+        return Err(err);
+    }
+    let json: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    let code = if code == 0 {
+        json.get("code").and_then(value_i64).unwrap_or(0)
+    } else {
+        code
+    };
+    let biz_code = json
+        .get("bizCode")
+        .and_then(value_i64)
+        .or_else(|| json.get("biz_code").and_then(value_i64));
+    let message = json
+        .get("message")
+        .or_else(|| json.get("msg"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let cookies = cookie_header();
+    crate::logger::log(
+        "debug",
+        "auth",
+        &format!(
+            "refresh response http={http_status} code={code} bizCode={} body_len={}",
+            biz_code
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            body.len()
+        ),
+    );
+    Ok(RefreshReport {
+        http_status,
+        code,
+        biz_code,
+        message,
+        cookies,
+    })
+}
+
 fn response_json(resp: *mut NeResp, target: &str) -> Result<Value, String> {
     let (code, err, body) = unsafe { take_resp(resp)? };
     if !err.is_empty() {
@@ -446,6 +534,13 @@ fn response_json(resp: *mut NeResp, target: &str) -> Result<Value, String> {
     let json: Value =
         serde_json::from_str(&body).map_err(|e| format!("{target}响应格式异常: {e}"))?;
     if let Some(status) = json.get("code").and_then(Value::as_i64) {
+        if status == 301 {
+            crate::logger::log(
+                "warn",
+                "auth",
+                &format!("need login target={target} code=301"),
+            );
+        }
         if status != 200 && status != 0 {
             let message = json
                 .get("message")
@@ -553,6 +648,13 @@ pub fn song_url(id: &str, level: &str) -> Result<(String, bool), String> {
             .pointer("/data/0/code")
             .and_then(Value::as_i64)
             .unwrap_or(code);
+        if code == 301 || inner_code == 301 {
+            crate::logger::log(
+                "warn",
+                "auth",
+                &format!("need login song-url id={id} code=301"),
+            );
+        }
         let message = json
             .pointer("/data/0/message")
             .and_then(Value::as_str)
@@ -576,6 +678,9 @@ pub fn song_like(id: &str, like: bool) -> Result<(), String> {
         );
         let (code, err, body) = take_resp(resp)?;
         crate::logger::log("info", "like", &format!("id={id} like={like} code={code}"));
+        if code == 301 {
+            crate::logger::log("warn", "auth", &format!("need login like id={id} code=301"));
+        }
         if code == 200 {
             return Ok(());
         }
@@ -618,7 +723,7 @@ fn qr_error(body: &str, code: f64, fallback: &str) -> String {
         })
 }
 
-unsafe fn take_resp(resp: *mut NeResp) -> Result<(i64, String, String), String> {
+unsafe fn take_resp_full(resp: *mut NeResp) -> Result<(i64, i64, String, String), String> {
     if resp.is_null() {
         return Err("libnetease 返回空响应".to_string());
     }
@@ -643,11 +748,16 @@ unsafe fn take_resp(resp: *mut NeResp) -> Result<(i64, String, String), String> 
         text
     };
     let code = (*resp).code as i64;
-    let http_status = (*resp).http_status;
+    let http_status = (*resp).http_status as i64;
     ne_resp_free(resp);
     if code == 0 && http_status == 0 && !err.is_empty() {
         return Err(err);
     }
+    Ok((code, http_status, err, body))
+}
+
+unsafe fn take_resp(resp: *mut NeResp) -> Result<(i64, String, String), String> {
+    let (code, _http_status, err, body) = take_resp_full(resp)?;
     Ok((code, err, body))
 }
 

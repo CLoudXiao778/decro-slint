@@ -99,8 +99,28 @@ impl AppState {
                 || lower.contains("max-age=0")
                 || lower.contains("expires=thu, 01 jan 1970");
             if expired {
+                if name.eq_ignore_ascii_case("MUSIC_U")
+                    || name.eq_ignore_ascii_case("MUSIC_R_U")
+                    || name.eq_ignore_ascii_case("MUSIC_A")
+                {
+                    crate::logger::log(
+                        "warn",
+                        "auth",
+                        &format!("cookie {name} removed by Set-Cookie"),
+                    );
+                }
                 jar.remove(name);
             } else {
+                if name.eq_ignore_ascii_case("MUSIC_U")
+                    || name.eq_ignore_ascii_case("MUSIC_R_U")
+                    || name.eq_ignore_ascii_case("MUSIC_A")
+                {
+                    crate::logger::log(
+                        "info",
+                        "auth",
+                        &format!("cookie {name} updated by Set-Cookie"),
+                    );
+                }
                 jar.insert(name.to_string(), value.to_string());
             }
         }
@@ -123,6 +143,15 @@ impl AppState {
             .ok()
             .and_then(|slot| slot.clone())
             .filter(|value| !value.trim().is_empty())
+    }
+
+    /// Replace the in-memory mirror without starting a new session. The C
+    /// cookie jar remains authoritative; this is only used after a token
+    /// refresh so direct reqwest calls see the renewed cookies.
+    pub fn set_cookies(&self, cookies: Option<String>) {
+        if let Ok(mut slot) = self.cookies.lock() {
+            *slot = cookies;
+        }
     }
 
     pub fn account(&self) -> Option<Account> {

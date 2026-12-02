@@ -585,7 +585,14 @@ ne_resp *ne_login_cellphone_captcha(const char *phone, const char *captcha,
     return r;
 }
 
-/* login_refresh_service.go — ApplyRequestStrategy + csrf, CallWeapi */
+/* login_refresh_service.go — ApplyRequestStrategy + csrf, CallWeapi.
+ *
+ * The Go service uses util.CallWeapi, which sends the jar cookies verbatim
+ * (including the os=pc cookie set by ApplyRequestStrategy). The C port used
+ * ne_create_weapi here, whose post_common() injects os=ios/appver=9.0.65 and
+ * therefore overwrote os=pc. NetEase's refresh endpoint rejects that request
+ * with bizCode=400, so the call looked successful (code=200) but never renewed
+ * anything. Keep the CallWeapi semantics. */
 ne_resp *ne_login_refresh(void) {
     ne_apply_request_strategy();
     const char *csrf = ne_jar_get(ne_global_jar(), "__csrf");
@@ -593,7 +600,7 @@ ne_resp *ne_login_refresh(void) {
     jmap_put(data, "csrf_token", csrf ? csrf : "");
     char url[640];
     snprintf(url, sizeof url, "%s/weapi/login/token/refresh", ne_api_base());
-    ne_resp *r = ne_create_weapi(url, data, NULL);
+    ne_resp *r = ne_call_weapi(url, data);
     jmap_free(data);
     return r;
 }
