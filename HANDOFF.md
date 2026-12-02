@@ -12,6 +12,7 @@
 - 历史上误发的雷达 0.4.3 / 0.4.4 release/tag 已删除；本次 `v0.4.3-slint` 是重新发布的当前版本
 - 0.4.3 之后迭代：`0.4.3+bdc3074` 完成审查修复：预解码缓冲声道对齐、同步 seek、进度量纲、首页缓存完整性、歌词分类检索、详情返回栈、Set-Cookie 同步等；Actions run 45105565107 通过
 - 0.4.3 之后迭代：`0.4.3+e39aace` 增加登录诊断与续期心跳（`login/token/refresh`、15 分钟 account 校验、窗口恢复检查、`MUSIC_R_U`、保存锁）；Actions run 46782289076 通过。待 Windows 真机看 `refresh response` / `heartbeat` / `need login` 日志和“复制登录诊断”；P2 的单 jar + 单写者持久化尚未做
+- 0.4.3 之后迭代：`0.4.3+f21820d` 补登录失效处理与试听边界（301/account=null 清 DPAPI/C jar、清个人首页/资料库/详情并弹扫码；试听 30 秒结束停止并提示不再自动下一首；续期间隔 6 小时）；Actions run 46919977439 通过。待 Windows 真机验证：失效时是否真的弹登录、VIP 歌曲是否恢复完整播放、试听结束提示
 - 定位：Tauri 版 Decro 的原生 Slint 重写，Windows x64 便携版。当前开始作为正式项目开发，不再是方案验证。
 - Tauri 参考仓库：`/home/cloud/code/neteaseM3PC`（只读参考；本对话后续专注修 Slint，不要再把两者混在一起改）。
 
