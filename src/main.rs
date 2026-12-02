@@ -5917,11 +5917,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if snapshot.ended {
                     if CURRENT_TRIAL.load(Ordering::Relaxed) {
-                        if let Some(ui) = &ui {
-                            handle_trial_end(ui, &audio);
-                        } else if let Ok(mut snap) = audio.snapshot.lock() {
-                            snap.ended = false;
-                        }
+                        handle_trial_end(&ui, &audio);
                         return;
                     }
                     if let Ok(mut snap) = audio.snapshot.lock() {
