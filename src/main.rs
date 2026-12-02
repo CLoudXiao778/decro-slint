@@ -1178,6 +1178,9 @@ static WINDOW_BACKGROUNDED: AtomicBool = AtomicBool::new(false);
 /// Last value sent to SMTC. Kept in one place so a direct update from
 /// `start_track`/errors and the 400 ms UI timer cannot diverge.
 static MEDIA_PLAYING: AtomicBool = AtomicBool::new(false);
+/// True while the currently resolved track was served as a 30s trial. The
+/// player must not silently auto-advance at the trial boundary.
+static CURRENT_TRIAL: AtomicBool = AtomicBool::new(false);
 
 fn set_media_playing(playing: bool) {
     if MEDIA_PLAYING.swap(playing, Ordering::Relaxed) != playing {
@@ -1284,6 +1287,23 @@ fn set_status_temp(ui: &AppWindow, message: String, duration: Duration) {
             }
         }
     });
+}
+
+/// A trial clip is not a normal track end. Clear the ended latch and explain
+/// why playback stopped; do not auto-advance to the next song.
+fn handle_trial_end(ui: &AppWindow, audio: &AudioHandle) {
+    CURRENT_TRIAL.store(false, Ordering::Relaxed);
+    if let Ok(mut snap) = audio.snapshot.lock() {
+        snap.ended = false;
+        snap.playing = false;
+    }
+    ui.set_loading(false);
+    ui.set_playing(false);
+    set_status_temp(
+        ui,
+        "试听结束；播放完整版需要 VIP 或购买该曲".to_string(),
+        Duration::from_millis(4200),
+    );
 }
 
 fn switch_page(ui: &AppWindow, page: &str) {
@@ -1933,6 +1953,7 @@ fn start_track(
     autoplay: bool,
 ) {
     let request = generation.fetch_add(1, Ordering::Relaxed) + 1;
+    CURRENT_TRIAL.store(false, Ordering::Relaxed);
     // Invalidate any in-flight load and stop the previous sink immediately.
     // The old request's Load (if it reaches the audio thread later) is rejected
     // by the token check, so a failed new track can never leave the previous
@@ -2244,6 +2265,7 @@ fn start_track(
             if generation.load(Ordering::Relaxed) != request {
                 return;
             }
+            CURRENT_TRIAL.store(resolved.trial, Ordering::Relaxed);
             update_ui(&ui, move |ui| {
                 if ui.get_current_id().as_str() == quality_track_id.as_str() {
                     ui.set_current_quality(actual_quality.into());
@@ -2896,7 +2918,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::mem::forget(cookie_timer);
     }
     // Login heartbeat: a light account check every 15 minutes, plus a token
-    // refresh at most once per 24h.
+    // refresh at most once per 6h.
     {
         let state = state.clone();
         let runtime = runtime.clone();
@@ -2912,6 +2934,131 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         );
         std::mem::forget(session_timer);
+    }
+    // A 301 from the refresh endpoint is a real logout, not a transient
+    // network error. Drop the stale personal UI immediately and open the QR
+    // dialog; otherwise the app looks logged in while every VIP URL request
+    // is anonymous and returns 30s trials.
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        let runtime = runtime.clone();
+        let catalog = catalog.clone();
+        let search_generation = search_generation.clone();
+        let detail_generation = detail_generation.clone();
+        let detail_history = detail_history.clone();
+        let mut handled = false;
+        let timer = Timer::default();
+        timer.start(TimerMode::Repeated, Duration::from_secs(1), move || {
+            if !auth::session_expired() {
+                handled = false;
+                return;
+            }
+            if handled {
+                return;
+            }
+            handled = true;
+            auth::expire_session(&state);
+            home_cache::clear();
+            search_generation.fetch_add(1, Ordering::Relaxed);
+            detail_generation.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut history) = detail_history.lock() {
+                history.clear();
+            }
+            if let Ok(mut catalog) = catalog.lock() {
+                catalog.detail.clear();
+                catalog.search_songs.clear();
+                catalog.search_playlists.clear();
+                catalog.search_lyric_tracks.clear();
+                catalog.library_playlists.clear();
+                catalog.library_recent.clear();
+                catalog.recent.clear();
+                catalog.daily.clear();
+                catalog.new_songs.clear();
+                catalog.playlists.clear();
+            }
+            if let Ok(mut set) = liked_ids().lock() {
+                set.clear();
+            }
+            if let Some(ui) = weak.upgrade() {
+                let was_open = ui.get_login_open();
+                ui.set_logged_in(false);
+                ui.set_account_name("".into());
+                ui.set_account_id("".into());
+                ui.set_account_initial("D".into());
+                ui.set_current_liked(false);
+                ui.set_library_playlists(ModelRc::from(Rc::new(VecModel::from(
+                    Vec::<PlaylistItem>::new(),
+                ))));
+                ui.set_library_tracks(ModelRc::from(Rc::new(VecModel::from(
+                    Vec::<TrackItem>::new(),
+                ))));
+                ui.set_library_playlists_expanded(false);
+                ui.set_library_common_count(8);
+                ui.set_library_playlists_total(0);
+                ui.set_recent_tracks(ModelRc::from(Rc::new(VecModel::from(
+                    Vec::<TrackItem>::new(),
+                ))));
+                ui.set_daily_tracks(ModelRc::from(Rc::new(VecModel::from(
+                    Vec::<TrackItem>::new(),
+                ))));
+                ui.set_new_tracks(ModelRc::from(Rc::new(VecModel::from(
+                    Vec::<TrackItem>::new(),
+                ))));
+                ui.set_playlists(ModelRc::from(Rc::new(VecModel::from(
+                    Vec::<PlaylistItem>::new(),
+                ))));
+                ui.set_recommend_all(ModelRc::from(Rc::new(VecModel::from(
+                    Vec::<PlaylistItem>::new(),
+                ))));
+                ui.set_detail_kind("".into());
+                ui.set_detail_id("".into());
+                ui.set_detail_title("".into());
+                ui.set_detail_meta("".into());
+                ui.set_detail_description("".into());
+                ui.set_detail_first_id("".into());
+                ui.set_detail_tracks(ModelRc::from(Rc::new(VecModel::from(
+                    Vec::<TrackItem>::new(),
+                ))));
+                ui.set_detail_albums(ModelRc::from(Rc::new(VecModel::from(
+                    Vec::<PlaylistItem>::new(),
+                ))));
+                ui.set_daily_feature(PlaylistItem {
+                    id: "daily".into(),
+                    title: "每日推荐".into(),
+                    meta: "登录后同步每日推荐".into(),
+                    cover: Image::default(),
+                    tint: Color::from_rgb_u8(201, 32, 39),
+                    pinned: false,
+                });
+                ui.set_feature_playlist(PlaylistItem {
+                    id: "".into(),
+                    title: "发现音乐".into(),
+                    meta: "登录后获取推荐歌单".into(),
+                    cover: Image::default(),
+                    tint: Color::from_rgb_u8(60, 40, 80),
+                    pinned: false,
+                });
+                ui.set_player_menu_open(false);
+                ui.set_detail_more_open(false);
+                ui.set_detail_track_menu_id("".into());
+                ui.set_player_open(false);
+                ui.set_player_visible(false);
+                ui.set_cover_flying(false);
+                ui.set_workspace_hidden(false);
+                ui.set_controls_ready(true);
+                ui.set_queue_open(false);
+                ui.set_login_open(true);
+                ui.set_status_text("登录已过期，请重新扫码；VIP 歌曲将只能试听".into());
+                switch_page(&ui, "home");
+                if !was_open {
+                    ui.invoke_refresh_qr();
+                }
+            }
+            // Put public recommendations back behind the login dialog.
+            load_home(&runtime, state.clone(), weak.clone(), catalog.clone());
+        });
+        std::mem::forget(timer);
     }
 
     ui.set_volume(snapshot.volume);
@@ -5769,6 +5916,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 if snapshot.ended {
+                    if CURRENT_TRIAL.load(Ordering::Relaxed) {
+                        if let Some(ui) = &ui {
+                            handle_trial_end(ui, &audio);
+                        } else if let Ok(mut snap) = audio.snapshot.lock() {
+                            snap.ended = false;
+                        }
+                        return;
+                    }
                     if let Ok(mut snap) = audio.snapshot.lock() {
                         snap.ended = false;
                     }
@@ -5838,6 +5993,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             if snapshot.ended {
+                if CURRENT_TRIAL.load(Ordering::Relaxed) {
+                    handle_trial_end(&ui, &audio);
+                    return;
+                }
                 if let Ok(mut snap) = audio.snapshot.lock() {
                     snap.ended = false;
                 }
@@ -5876,7 +6035,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ui.set_account_initial(initial.into());
                     });
                     // Extend MUSIC_U before the first authenticated page
-                    // loads, but at most once per 24h so repeated launches do
+                    // loads, but at most once per 6h so repeated launches do
                     // not hammer the refresh endpoint.
                     let _ = auth::refresh_if_due(&state).await;
                     load_home(&task_runtime, state.clone(), weak.clone(), catalog.clone());

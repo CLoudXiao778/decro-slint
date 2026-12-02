@@ -25,7 +25,10 @@ static SESSION_EXPIRED: AtomicBool = AtomicBool::new(false);
 /// process start or a new login instead of retrying every heartbeat.
 static REFRESH_PAUSED: AtomicBool = AtomicBool::new(false);
 
-const REFRESH_INTERVAL_SECS: u64 = 24 * 60 * 60;
+// The log from 2026-12-02 showed a 12.4h-old refresh being skipped by the old
+// 24h interval, followed by a 301 ten minutes later. Six hours keeps the
+// access token warmer without touching the login endpoint.
+const REFRESH_INTERVAL_SECS: u64 = 6 * 60 * 60;
 const AUTH_COOKIE_NAMES: [&str; 3] = ["MUSIC_U", "MUSIC_R_U", "MUSIC_A"];
 
 #[derive(Serialize)]
@@ -615,7 +618,7 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
         }
         Err(error) => {
             // Keep the renewed token in memory, but do not advance the
-            // 24h marker: the next heartbeat will retry the save.
+            // 6h marker: the next heartbeat will retry the save.
             crate::logger::log(
                 "warn",
                 "auth",
@@ -635,7 +638,7 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
     }
 }
 
-/// Refresh at most once per 24h. Called at startup, after a heartbeat, and
+/// Refresh at most once per 6h. Called at startup, after a heartbeat, and
 /// from the window-restore path.
 pub async fn refresh_if_due(state: &AppState) -> SessionRefresh {
     if SESSION_EXPIRED.load(Ordering::Relaxed) || REFRESH_PAUSED.load(Ordering::Relaxed) {
@@ -796,6 +799,29 @@ pub async fn maintain_session(state: &AppState) {
             );
         }
     }
+}
+
+/// True once the server explicitly invalidated the session and the UI has not
+/// completed a new login yet. The main loop turns this into a visible login
+/// prompt; it must not be treated as a transient network error.
+pub fn session_expired() -> bool {
+    SESSION_EXPIRED.load(Ordering::Relaxed)
+}
+
+/// Clear the dead local credentials and account state after a confirmed 301.
+/// The current playback queue is intentionally left alone; the UI decides how
+/// much personal data to drop and opens the login dialog separately.
+pub fn expire_session(state: &AppState) {
+    SESSION_EXPIRED.store(true, Ordering::Relaxed);
+    let _ = clear_cookies();
+    crate::libnetease::clear_cookies();
+    let _ = fs::remove_file(refresh_marker_path());
+    state.set_session(None, None);
+    crate::logger::log(
+        "warn",
+        "auth",
+        "session expired; cleared DPAPI credentials and C cookie jar",
+    );
 }
 
 /// Redacted text for the settings-page "copy login diagnostics" action.
