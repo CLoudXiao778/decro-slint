@@ -4,15 +4,16 @@
 
 - 工作目录：`/home/cloud/code/decro-slint`
 - 仓库：`https://github.com/CLoudXiao778/decro-slint`，分支 `main`
-- 当前版本：`0.4.4`（发版准备完成，tag `v0.4.4-slint` 待推送；发布链接与 SHA256 在 tag Actions 成功后补）
-- 最新发布：`v0.4.3-slint`（历史版本，链接见下）；0.4.4 发布后将替换为本轮结果
-  - 历史资产：`Decro.Slint_0.4.3_portable_x64.zip`
-  - 历史 SHA256：`a5958ff0734fd844d4d5255eedd1e265d5b4d894f500910099374367b6d70a3a`
-- 历史上误发的雷达 0.4.3 release/tag 已删除；`v0.4.3-slint` 是上一版，当前正在发布 `v0.4.4-slint`
+- 当前版本：`0.4.4`（已发布预发布版 `v0.4.4-slint`，commit `0b2ffcb`；后续普通迭代构建显示为 `0.4.4+<short hash>`）
+- 最新发布：`https://github.com/CLoudXiao778/decro-slint/releases/tag/v0.4.4-slint`
+  - 资产：`Decro.Slint_0.4.4_portable_x64.zip`
+  - SHA256：`deaa8f57e58b5ab5bb889fbe805864bb722cb3c502b7b563d2567eb4b85be71a`
+  - 预发布；A/B/C 三批审查修复（实际音质/错误与 seek/四态登录/缓存快照/LRC/播放模式/歌词体验/喜欢入口/详情缓存/返回滚动/本地搜索/扫码恢复/真实来源上报）
+- 历史上误发的雷达 0.4.3 release/tag 已删除；`v0.4.3-slint` 是上一版，当前最新为 `v0.4.4-slint`
 - 0.4.3 之后迭代：`0.4.3+bdc3074` 完成审查修复：预解码缓冲声道对齐、同步 seek、进度量纲、首页缓存完整性、歌词分类检索、详情返回栈、Set-Cookie 同步等；Actions run 45105565107 通过
 - 0.4.3 之后迭代：`0.4.3+e39aace` 增加登录诊断与续期心跳（`login/token/refresh`、15 分钟 account 校验、窗口恢复检查、`MUSIC_R_U`、保存锁）；Actions run 46782289076 通过。待 Windows 真机看 `refresh response` / `heartbeat` / `need login` 日志和“复制登录诊断”；P2 的单 jar + 单写者持久化尚未做
 - 0.4.3 之后迭代：`0.4.3+f21820d` 补登录失效处理与试听边界（301/account=null 清 DPAPI/C jar、清个人首页/资料库/详情并弹扫码；试听 30 秒结束停止并提示不再自动下一首；续期间隔 6 小时）；Actions run 46919977439 通过。待 Windows 真机验证：失效时是否真的弹登录、VIP 歌曲是否恢复完整播放、试听结束提示
-- 0.4.4 准备：A/B/C 三批审查修复已合入 main（实际音质、错误/seek、四态登录、首页/资料库快照、LRC 清洗、播放模式/上一首、歌词跟随/首句前/交叉淡入、喜欢入口/轻量 likes、详情缓存/返回栈/本地搜索、扫码落盘/重试、真实来源上报）；最终发版 commit 以本轮 release 提交为准
+- 0.4.4 发布：A/B/C 三批审查修复已合入 main（实际音质、错误/seek、四态登录、首页/资料库快照、LRC 清洗、播放模式/上一首、歌词跟随/首句前/交叉淡入、喜欢入口/轻量 likes、详情缓存/返回栈/本地搜索、扫码落盘/重试、真实来源上报）；release commit `0b2ffcb`，tag `v0.4.4-slint`
 - 定位：Tauri 版 Decro 的原生 Slint 重写，Windows x64 便携版。当前开始作为正式项目开发，不再是方案验证。
 - Tauri 参考仓库：`/home/cloud/code/neteaseM3PC`（只读参考；本对话后续专注修 Slint，不要再把两者混在一起改）。
 
@@ -81,7 +82,7 @@
 
 ## 当前待办/风险
 
-- **最新发布为 0.4.3（历史）**：`v0.4.3-slint` 已由 GitHub Actions 自动发布并校验 SHA256；0.4.4 发布结果待 tag Actions 成功后补入本节。
+- **最新发布为 0.4.4**：`v0.4.4-slint` 已由 GitHub Actions 自动发布并校验 SHA256（`deaa8f57e58b5ab5bb889fbe805864bb722cb3c502b7b563d2567eb4b85be71a`）。
 - **0.4.4 待 Windows 真机验证**：重点验证实际音质徽标（服务端降档/重启恢复）、拖动与加载中 seek、损坏音频/seek 失败提示、断网冷启动不弹扫码、首页/资料库缓存与分区失败、LRC 制作人员清洗与 offset、四模式队列与上一首 3 秒、歌词首句前/缓动/120ms 刷新、封面交叉淡入、喜欢入口/详情缓存/返回滚动/本地搜索、扫码弱网重试、播放上报来源与去重。0.4.3 的音频缓冲/MMCSS、任务栏按钮、输出设备跟随仍需真机日志确认。
 - **Windows 播放设备跟随待真机验证**：音频线程每 750ms 比对一次系统默认输出端点 ID，切换后重建 cpal 输出流并在新设备上恢复当前曲目。日志应出现 `default output changed; reopened ...`；重点验证播放中/暂停中切换扬声器↔耳机、蓝牙设备、曲尾 3 秒内切换。无法取得端点 ID 时回退为不跟随。
 - **Windows 11 任务栏**：如果系统不显示传统缩略图工具栏，任务栏上一首/播放暂停/下一首按钮不可见；进度条仍可用。已改为在 `TaskbarButtonCreated` 后注册并监听 Explorer 重启，窗口子类在事件循环中等待原生窗口就绪后安装；需真机确认悬停任务栏图标时按钮可见且点击有反应（日志 `taskbar button clicked id=`）、Explorer 重启后仍能恢复。
