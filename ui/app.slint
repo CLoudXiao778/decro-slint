@@ -29,6 +29,7 @@ export struct LyricItem {
     time: float,
     text: string,
     translation: string,
+    long: bool,
 }
 
 export struct LyricResultItem {
@@ -951,13 +952,14 @@ component LyricView inherits Flickable {
                 horizontal-stretch: 1;
                 text: line.text;
                 color: index == root.current ? #ffffff : #ffffff78;
-                font-size: index == root.current ? 38px : 23px;
+                font-size: index == root.current ? (line.long ? 27px : 38px) : 23px;
                 font-weight: index == root.current ? 700 : 400;
                 horizontal-alignment: center;
+                wrap: index == root.current && line.long ? word-wrap : no-wrap;
                 overflow: elide;
                 animate color { duration: 180ms; }
             }
-            if line.translation != "" && root.show-translation : Text {
+            if line.translation != "" && root.show-translation && !(index == root.current && line.long) : Text {
                 horizontal-stretch: 1;
                 text: line.translation;
                 color: index == root.current ? #ffffffa8 : #ffffff66;
@@ -1091,11 +1093,18 @@ export component AppWindow inherits Window {
     in-out property <bool> player-menu-open;
     in property <color> current-cover: #c92027;
     in property <image> current-cover-image;
+    in property <image> previous-cover-image;
+    in-out property <float> cover-fade: 1;
+    animate cover-fade { duration: 280ms; easing: ease-out; }
     in property <image> current-backdrop;
+    in property <image> previous-backdrop;
+    in-out property <float> backdrop-fade: 1;
+    animate backdrop-fade { duration: 280ms; easing: ease-out; }
     in property <string> position-text: "00:00";
     in property <string> duration-text: "00:00";
     in property <bool> playing;
     in property <bool> loading;
+    in property <string> play-mode-label: "顺序";
     in property <bool> current-liked;
     in-out property <float> progress;
     in-out property <bool> seeking: false;
@@ -1125,10 +1134,17 @@ export component AppWindow inherits Window {
     in-out property <length> player-next-target-h: 62px;
     in-out property <bool> lyrics-mode;
     in property <[LyricItem]> lyrics;
-    in property <int> lyric-index;
+    in-out property <int> lyric-index;
     in-out property <bool> lyric-follow: true;
     in-out property <length> lyric-scroll-y;
+    in-out property <length> lyric-render-y: 0px;
+    animate lyric-render-y { duration: root.lyric-follow ? 280ms : 0ms; easing: ease-out; }
     out property <length> lyric-target-y: root.lyric-y-for(root.lyric-index);
+    changed lyric-scroll-y => {
+        if (root.lyric-follow) {
+            root.lyric-render-y = root.lyric-scroll-y;
+        }
+    }
 
     pure function lyric-y-for(index: int) -> length {
         // `lyric-scroll-y` is a positive scroll offset. The Flickable's
@@ -1170,6 +1186,7 @@ export component AppWindow inherits Window {
     callback toggle-like();
     callback next();
     callback prev();
+    callback cycle-play-mode();
     callback seek(float);
     callback seek-preview(float);
     callback seek-commit(float);
@@ -2415,13 +2432,19 @@ export component AppWindow inherits Window {
                 drop-shadow-offset-y: 5px;
                 Image {
                     width: 100%; height: 100%;
+                    source: root.previous-cover-image;
+                    image-fit: cover;
+                }
+                Image {
+                    width: 100%; height: 100%;
                     source: root.current-cover-image;
                     image-fit: cover;
+                    opacity: root.cover-fade;
                     transform-scale-x: dock-cover-tap.has-hover && !root.cover-flying ? 104% : 100%;
                     transform-scale-y: dock-cover-tap.has-hover && !root.cover-flying ? 104% : 100%;
                     animate transform-scale-x, transform-scale-y { duration: 180ms; }
                 }
-                if root.current-cover-image.width == 0 : Text {
+                if root.current-cover-image.width == 0 && root.previous-cover-image.width == 0 : Text {
                     x: 0; y: 0; width: 100%; height: 100%;
                     text: "♪";
                     color: #ffffff88;
@@ -2743,9 +2766,20 @@ export component AppWindow inherits Window {
             y: 0;
             width: 100%;
             height: 100%;
+            source: root.previous-backdrop;
+            image-fit: cover;
+            image-rendering: smooth;
+        }
+        Image {
+            visible: root.cover-accent && !root.low-power;
+            x: 0;
+            y: 0;
+            width: 100%;
+            height: 100%;
             source: root.current-backdrop;
             image-fit: cover;
             image-rendering: smooth;
+            opacity: root.backdrop-fade;
         }
         Rectangle {
             width: 100%;
@@ -2848,13 +2882,19 @@ export component AppWindow inherits Window {
                         drop-shadow-offset-y: 24px;
                         Image {
                             width: 100%; height: 100%;
+                            source: root.previous-cover-image;
+                            image-fit: cover;
+                        }
+                        Image {
+                            width: 100%; height: 100%;
                             source: root.current-cover-image;
                             image-fit: cover;
+                            opacity: root.cover-fade;
                             transform-scale-x: cover-tap.has-hover ? 103% : 100%;
                             transform-scale-y: cover-tap.has-hover ? 103% : 100%;
                             animate transform-scale-x, transform-scale-y { duration: 380ms; }
                         }
-                        if root.current-cover-image.width == 0 : Text {
+                        if root.current-cover-image.width == 0 && root.previous-cover-image.width == 0 : Text {
                             x: 0; y: 0; width: 100%; height: 100%;
                             text: "♪";
                             color: #ffffff66;
@@ -3084,32 +3124,48 @@ export component AppWindow inherits Window {
                         label: "回到当前";
                         clicked => {
                             root.lyric-follow = true;
+                            root.lyric-render-y = root.lyric-target-y;
                             root.lyric-scroll-y = root.lyric-target-y;
                         }
                     }
                 }
-                LyricView {
+                lyrics-stage := Rectangle {
                     vertical-stretch: 1;
-                    lines: root.lyrics;
-                    current: root.lyric-index;
-                    line-height: root.lyric-line-height;
-                    verse-padding: root.lyric-padding;
-                    show-translation: root.show-translation;
-                    scroll-target <=> root.lyric-scroll-y;
-                    height-changed(value) => {
-                        root.lyric-view-height = value;
-                        if (root.lyric-follow) {
-                            root.lyric-scroll-y = root.lyric-target-y;
+                    background: transparent;
+                    LyricView {
+                        width: 100%;
+                        height: 100%;
+                        lines: root.lyrics;
+                        current: root.lyric-index;
+                        line-height: root.lyric-line-height;
+                        verse-padding: root.lyric-padding;
+                        show-translation: root.show-translation;
+                        scroll-target: root.lyric-render-y;
+                        height-changed(value) => {
+                            root.lyric-view-height = value;
+                            if (root.lyric-follow) {
+                                root.lyric-scroll-y = root.lyric-target-y;
+                            }
+                        }
+                        user-scrolled(value) => {
+                            root.lyric-follow = false;
+                            root.lyric-render-y = value;
+                            root.lyric-scroll-y = value;
+                        }
+                        line-clicked(index, time) => {
+                            root.lyric-index = index;
+                            root.lyric-follow = true;
+                            root.lyric-scroll-y = root.lyric-y-for(index);
+                            root.seek-lyric(time);
                         }
                     }
-                    user-scrolled(value) => {
-                        root.lyric-follow = false;
-                        root.lyric-scroll-y = value;
+                    Rectangle {
+                        x: 0; y: 0; width: 100%; height: 52px;
+                        background: @linear-gradient(180deg, #090a0ce8 0%, #090a0c00 100%);
                     }
-                    line-clicked(index, time) => {
-                        root.lyric-follow = true;
-                        root.lyric-scroll-y = root.lyric-y-for(index);
-                        root.seek-lyric(time);
+                    Rectangle {
+                        x: 0; y: parent.height - 52px; width: 100%; height: 52px;
+                        background: @linear-gradient(180deg, #090a0c00 0%, #090a0ce8 100%);
                     }
                 }
                 }
@@ -3158,6 +3214,13 @@ export component AppWindow inherits Window {
                             button-size: 36px;
                             background-color: root.queue-open ? #ffffff1f : transparent;
                             clicked => { root.toggle-queue(); }
+                        }
+                        PillButton {
+                            label: root.play-mode-label;
+                            width: 72px;
+                            height: 28px;
+                            on-dark: true;
+                            clicked => { root.cycle-play-mode(); }
                         }
                     }
                     Rectangle { horizontal-stretch: 1; }

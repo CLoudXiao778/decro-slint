@@ -33,6 +33,8 @@ use state::AppState;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
+use rand::seq::SliceRandom;
+
 slint::include_modules!();
 
 /// Shown in the settings footer, e.g. `0.4.2+18df9b6`. The base version only
@@ -54,12 +56,46 @@ struct Catalog {
     detail: Vec<netease::TrackDto>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum PlayMode {
+    #[default]
+    Sequential,
+    Loop,
+    Single,
+    Shuffle,
+}
+
+impl PlayMode {
+    fn next(self) -> Self {
+        match self {
+            Self::Sequential => Self::Loop,
+            Self::Loop => Self::Single,
+            Self::Single => Self::Shuffle,
+            Self::Shuffle => Self::Sequential,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Sequential => "顺序",
+            Self::Loop => "列表循环",
+            Self::Single => "单曲循环",
+            Self::Shuffle => "随机",
+        }
+    }
+}
+
 #[derive(Default)]
 struct Player {
     queue: Vec<netease::TrackDto>,
+    /// Original queue order, kept while shuffle mode is active so turning
+    /// shuffle off can restore the playlist order and the current track.
+    original_queue: Vec<netease::TrackDto>,
     index: usize,
     current: Option<netease::TrackDto>,
     resume_position: f32,
+    mode: PlayMode,
 }
 
 #[derive(Default, Clone)]
@@ -92,6 +128,11 @@ struct SavedPlayer {
     actual_quality: String,
     #[serde(default)]
     requested_quality: String,
+    #[serde(default)]
+    mode: PlayMode,
+    /// Original-order window used to leave shuffle mode after a restart.
+    #[serde(default)]
+    original_queue: Vec<netease::TrackDto>,
 }
 
 enum AudioCmd {
@@ -1239,6 +1280,48 @@ fn blurred_backdrop_buffer(path: &std::path::Path) -> Option<SharedPixelBuffer<R
     Some(buffer)
 }
 
+/// Install new cover/backdrop images with a short cross-fade. The old image
+/// stays underneath until the new one has been decoded and the UI has had a
+/// chance to start the fade; rapid track switches never clear the previous
+/// image first.
+fn apply_current_art(
+    ui: &AppWindow,
+    track_id: &str,
+    image: Option<SharedPixelBuffer<Rgba8Pixel>>,
+    backdrop: Option<SharedPixelBuffer<Rgba8Pixel>>,
+) {
+    if let Some(image) = image {
+        let old = ui.get_current_cover_image();
+        ui.set_previous_cover_image(old);
+        ui.set_cover_fade(0.0);
+        ui.set_current_cover_image(Image::from_rgba8(image));
+        let handle = ui.as_weak();
+        let id = track_id.to_string();
+        Timer::single_shot(Duration::from_millis(20), move || {
+            if let Some(ui) = handle.upgrade() {
+                if ui.get_current_id().as_str() == id {
+                    ui.set_cover_fade(1.0);
+                }
+            }
+        });
+    }
+    if let Some(backdrop) = backdrop {
+        let old = ui.get_current_backdrop();
+        ui.set_previous_backdrop(old);
+        ui.set_backdrop_fade(0.0);
+        ui.set_current_backdrop(Image::from_rgba8(backdrop));
+        let handle = ui.as_weak();
+        let id = track_id.to_string();
+        Timer::single_shot(Duration::from_millis(20), move || {
+            if let Some(ui) = handle.upgrade() {
+                if ui.get_current_id().as_str() == id {
+                    ui.set_backdrop_fade(1.0);
+                }
+            }
+        });
+    }
+}
+
 /// Regenerate the blurred cover backdrop for the current track after a
 /// display pref changes. Decoding stays off the UI thread.
 fn refresh_current_backdrop(
@@ -1261,7 +1344,7 @@ fn refresh_current_backdrop(
         let Some(buffer) = buffer else { return };
         update_ui(&ui, move |ui| {
             if ui.get_current_id().as_str() == id.as_str() {
-                ui.set_current_backdrop(Image::from_rgba8(buffer));
+                apply_current_art(ui, &id, None, Some(buffer));
             }
         });
     });
@@ -1511,6 +1594,22 @@ fn ended_is_natural(snapshot: &AudioSnapshot) -> bool {
         None
     };
     audio_buffer::natural_end(snapshot.position, duration)
+}
+
+/// Index of the lyric line that should be highlighted at `position`.
+/// Returns `None` before the first line (so the intro does not highlight the
+/// first credit/lyric) and picks the last line for duplicate timestamps.
+fn lyric_index_at(lines: &[netease::LyricLine], position: f32) -> Option<usize> {
+    if !position.is_finite() {
+        return None;
+    }
+    let mut found = None;
+    for (index, line) in lines.iter().enumerate() {
+        if line.time as f32 <= position {
+            found = Some(index);
+        }
+    }
+    found
 }
 
 fn switch_page(ui: &AppWindow, page: &str) {
@@ -1974,28 +2073,53 @@ fn load_saved_player() -> Option<SavedPlayer> {
     Some(saved)
 }
 
+fn player_window(tracks: &[netease::TrackDto], index: usize) -> (Vec<netease::TrackDto>, usize) {
+    let index = index.min(tracks.len().saturating_sub(1));
+    // Keep a generous context window (Tauri keeps up to 500). Near the queue
+    // end the window is shifted so `prev` can still reach earlier tracks
+    // instead of collapsing to ~50 entries.
+    let start = index
+        .saturating_sub(250)
+        .min(tracks.len().saturating_sub(500));
+    let end = (start + 500).min(tracks.len());
+    (tracks[start..end].to_vec(), index - start)
+}
+
 fn save_player(player: &Arc<Mutex<Player>>, position: f32) {
-    let (queue, index, position) = match player.lock() {
+    let (queue, index, position, mode, original_queue) = match player.lock() {
         Ok(player) => {
             if player.queue.is_empty() {
                 return;
             }
             let index = player.index.min(player.queue.len() - 1);
-            // Keep a generous context window (Tauri keeps up to 500). Near
-            // the queue end the window is shifted so `prev` can still reach
-            // earlier tracks instead of collapsing to ~50 entries.
-            let start = index
-                .saturating_sub(250)
-                .min(player.queue.len().saturating_sub(500));
-            let end = (start + 500).min(player.queue.len());
+            let (queue, window_index) = player_window(&player.queue, index);
+            let original_queue =
+                if player.mode == PlayMode::Shuffle && !player.original_queue.is_empty() {
+                    let original_index = player
+                        .current
+                        .as_ref()
+                        .and_then(|current| {
+                            player
+                                .original_queue
+                                .iter()
+                                .position(|track| track.id == current.id)
+                        })
+                        .unwrap_or(index);
+                    let (window, _) = player_window(&player.original_queue, original_index);
+                    window
+                } else {
+                    Vec::new()
+                };
             (
-                player.queue[start..end].to_vec(),
-                index - start,
+                queue,
+                window_index,
                 if position.is_finite() && position > 0.0 {
                     position
                 } else {
                     0.0
                 },
+                player.mode,
+                original_queue,
             )
         }
         Err(_) => return,
@@ -2010,6 +2134,8 @@ fn save_player(player: &Arc<Mutex<Player>>, position: f32) {
         position,
         actual_quality: quality.actual,
         requested_quality: quality.requested,
+        mode,
+        original_queue,
     }) {
         let _ = write_atomic(
             &paths::data_dir().join("last-playback.json"),
@@ -2324,8 +2450,6 @@ fn start_track(
         ui.set_position_text(format_clock(resume_at).into());
         ui.set_duration_text(format_clock(duration).into());
         ui.set_current_cover(cover);
-        ui.set_current_cover_image(Image::default());
-        ui.set_current_backdrop(Image::default());
         ui.set_duration(duration);
         // SeekBar and the dock divide progress by duration, so progress is
         // in seconds, not a 0..1 ratio.
@@ -2336,7 +2460,7 @@ fn start_track(
         ui.set_lyrics(ModelRc::from(Rc::new(VecModel::from(
             Vec::<LyricItem>::new(),
         ))));
-        ui.set_lyric_index(0);
+        ui.set_lyric_index(-1);
         ui.set_lyric_follow(true);
         ui.set_lyric_scroll_y(0.0);
         ui.set_queue_tracks(ModelRc::from(Rc::new(VecModel::from(track_items_for_ui(
@@ -2379,6 +2503,7 @@ fn start_track(
                         time: 0.0,
                         text: "暂无歌词".into(),
                         translation: "".into(),
+                        long: false,
                     }]
                 } else {
                     lines
@@ -2387,13 +2512,17 @@ fn start_track(
                             time: line.time as f32,
                             text: line.text.clone().into(),
                             translation: line.translation.clone().unwrap_or_default().into(),
+                            long: line.text.chars().count() > 24,
                         })
                         .collect()
                 };
+                let initial_index = lyric_index_at(&lines, ui.get_progress())
+                    .map(|index| index as i32)
+                    .unwrap_or(-1);
                 ui.set_lyrics(ModelRc::from(Rc::new(VecModel::from(items))));
-                ui.set_lyric_index(0);
+                ui.set_lyric_index(initial_index);
                 ui.set_lyric_follow(true);
-                ui.set_lyric_scroll_y(0.0);
+                ui.set_lyric_scroll_y(ui.get_lyric_target_y());
             });
         });
     }
@@ -2441,12 +2570,7 @@ fn start_track(
                 if ui.get_current_id().as_str() != track_id.as_str() {
                     return;
                 }
-                if let Some(image) = image {
-                    ui.set_current_cover_image(Image::from_rgba8(image));
-                }
-                if let Some(backdrop) = backdrop {
-                    ui.set_current_backdrop(Image::from_rgba8(backdrop));
-                }
+                apply_current_art(ui, &track_id, image, backdrop);
             });
         });
     }
@@ -2591,8 +2715,147 @@ fn toggle_playback(
     }
 }
 
-fn play_relative(
-    delta: isize,
+fn natural_next_index(index: usize, len: usize, mode: PlayMode) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let index = index.min(len - 1);
+    match mode {
+        PlayMode::Single => Some(index),
+        PlayMode::Sequential if index + 1 >= len => None,
+        PlayMode::Sequential => Some(index + 1),
+        PlayMode::Loop | PlayMode::Shuffle => Some((index + 1) % len),
+    }
+}
+
+fn manual_next_index(index: usize, len: usize, mode: PlayMode) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let index = index.min(len - 1);
+    if index + 1 < len {
+        Some(index + 1)
+    } else if matches!(mode, PlayMode::Loop | PlayMode::Shuffle) {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+fn manual_prev_index(index: usize, len: usize, mode: PlayMode) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let index = index.min(len - 1);
+    if index > 0 {
+        Some(index - 1)
+    } else if matches!(mode, PlayMode::Loop | PlayMode::Shuffle) {
+        Some(len - 1)
+    } else {
+        None
+    }
+}
+
+fn shuffle_keep_current(player: &mut Player) {
+    if player.queue.len() < 2 {
+        return;
+    }
+    let current_id = player
+        .current
+        .as_ref()
+        .map(|track| track.id.clone())
+        .or_else(|| player.queue.get(player.index).map(|track| track.id.clone()));
+    player.queue.shuffle(&mut rand::thread_rng());
+    if let Some(current_id) = current_id {
+        if let Some(index) = player.queue.iter().position(|track| track.id == current_id) {
+            player.index = index;
+        }
+    }
+}
+
+/// Replace the queue and keep `original_queue` in sync. While shuffle mode is
+/// active the new queue is shuffled around the selected track.
+fn set_player_queue(
+    player: &Arc<Mutex<Player>>,
+    tracks: Vec<netease::TrackDto>,
+    index: usize,
+) -> Option<netease::TrackDto> {
+    if tracks.is_empty() {
+        return None;
+    }
+    let mut player = player.lock().ok()?;
+    player.queue = tracks;
+    player.original_queue = player.queue.clone();
+    player.index = index.min(player.queue.len() - 1);
+    player.current = Some(player.queue[player.index].clone());
+    player.resume_position = 0.0;
+    if player.mode == PlayMode::Shuffle {
+        shuffle_keep_current(&mut player);
+    }
+    player.current.clone()
+}
+
+fn set_play_mode(player: &Arc<Mutex<Player>>, mode: PlayMode) -> Option<PlayMode> {
+    let mut player = player.lock().ok()?;
+    if player.mode == mode {
+        return None;
+    }
+    let current_id = player.current.as_ref().map(|track| track.id.clone());
+    match mode {
+        PlayMode::Shuffle => {
+            player.original_queue = player.queue.clone();
+            shuffle_keep_current(&mut player);
+        }
+        _ if player.mode == PlayMode::Shuffle => {
+            if !player.original_queue.is_empty() {
+                player.queue = player.original_queue.clone();
+                let restored_index =
+                    current_id.and_then(|id| player.queue.iter().position(|track| track.id == id));
+                player.index = restored_index
+                    .unwrap_or_else(|| player.index.min(player.queue.len().saturating_sub(1)));
+            }
+        }
+        _ => {}
+    }
+    player.mode = mode;
+    Some(mode)
+}
+
+fn refresh_queue_ui(ui: &AppWindow, player: &Arc<Mutex<Player>>) {
+    if let Ok(player) = player.lock() {
+        ui.set_queue_tracks(ModelRc::from(Rc::new(VecModel::from(track_items_for_ui(
+            &player.queue,
+        )))));
+        ui.set_queue_index(player.index as i32);
+    }
+}
+
+fn play_queued_track(
+    track: netease::TrackDto,
+    runtime: &Arc<tokio::runtime::Runtime>,
+    state: &Arc<AppState>,
+    ui: &Weak<AppWindow>,
+    audio: &AudioHandle,
+    player: &Arc<Mutex<Player>>,
+    lyrics: &Arc<Mutex<Vec<netease::LyricLine>>>,
+    generation: &Arc<AtomicU64>,
+    prefs: &Arc<Mutex<Prefs>>,
+) {
+    start_track(
+        runtime,
+        state.clone(),
+        ui.clone(),
+        audio.clone(),
+        player.clone(),
+        lyrics.clone(),
+        generation.clone(),
+        prefs.clone(),
+        track,
+        true,
+    );
+}
+
+fn play_next_manual(
     runtime: &Arc<tokio::runtime::Runtime>,
     state: &Arc<AppState>,
     ui: &Weak<AppWindow>,
@@ -2607,30 +2870,106 @@ fn play_relative(
             Ok(player) => player,
             Err(_) => return,
         };
-        if player.queue.is_empty() {
+        let Some(next) = manual_next_index(player.index, player.queue.len(), player.mode) else {
             if let Some(ui) = ui.upgrade() {
-                set_status_temp(&ui, "播放队列为空".to_string(), Duration::from_millis(2000));
+                set_status_temp(
+                    &ui,
+                    "已到播放队列末尾".to_string(),
+                    Duration::from_millis(1800),
+                );
             }
             return;
-        }
-        let next = (player.index as isize + delta).rem_euclid(player.queue.len() as isize) as usize;
+        };
         player.index = next;
         let track = player.queue[next].clone();
         player.current = Some(track.clone());
         player.resume_position = 0.0;
         track
     };
-    start_track(
-        runtime,
-        state.clone(),
-        ui.clone(),
-        audio.clone(),
-        player.clone(),
-        lyrics.clone(),
-        generation.clone(),
-        prefs.clone(),
-        track,
-        true,
+    play_queued_track(
+        track, runtime, state, ui, audio, player, lyrics, generation, prefs,
+    );
+}
+
+fn play_prev_manual(
+    runtime: &Arc<tokio::runtime::Runtime>,
+    state: &Arc<AppState>,
+    ui: &Weak<AppWindow>,
+    audio: &AudioHandle,
+    player: &Arc<Mutex<Player>>,
+    lyrics: &Arc<Mutex<Vec<netease::LyricLine>>>,
+    generation: &Arc<AtomicU64>,
+    prefs: &Arc<Mutex<Prefs>>,
+) {
+    if current_position(audio, player, generation) > 3.0 {
+        if let Ok(mut player) = player.lock() {
+            player.resume_position = 0.0;
+        }
+        let token = generation.load(Ordering::Relaxed);
+        let _ = audio.tx.send(AudioCmd::Seek { value: 0.0, token });
+        if let Some(ui) = ui.upgrade() {
+            ui.set_progress(0.0);
+            ui.set_position_text("00:00".into());
+            ui.set_lyric_follow(true);
+        }
+        return;
+    }
+    let track = {
+        let mut player = match player.lock() {
+            Ok(player) => player,
+            Err(_) => return,
+        };
+        let Some(previous) = manual_prev_index(player.index, player.queue.len(), player.mode)
+        else {
+            return;
+        };
+        player.index = previous;
+        let track = player.queue[previous].clone();
+        player.current = Some(track.clone());
+        player.resume_position = 0.0;
+        track
+    };
+    play_queued_track(
+        track, runtime, state, ui, audio, player, lyrics, generation, prefs,
+    );
+}
+
+fn play_next_natural(
+    runtime: &Arc<tokio::runtime::Runtime>,
+    state: &Arc<AppState>,
+    ui: &Weak<AppWindow>,
+    audio: &AudioHandle,
+    player: &Arc<Mutex<Player>>,
+    lyrics: &Arc<Mutex<Vec<netease::LyricLine>>>,
+    generation: &Arc<AtomicU64>,
+    prefs: &Arc<Mutex<Prefs>>,
+) {
+    let track = {
+        let mut player = match player.lock() {
+            Ok(player) => player,
+            Err(_) => return,
+        };
+        let Some(next) = natural_next_index(player.index, player.queue.len(), player.mode) else {
+            if let Some(ui) = ui.upgrade() {
+                ui.set_playing(false);
+                ui.set_loading(false);
+                set_status_temp(
+                    &ui,
+                    "已播放到队列末尾".to_string(),
+                    Duration::from_millis(2400),
+                );
+            }
+            set_media_playing(false);
+            return;
+        };
+        player.index = next;
+        let track = player.queue[next].clone();
+        player.current = Some(track.clone());
+        player.resume_position = 0.0;
+        track
+    };
+    play_queued_track(
+        track, runtime, state, ui, audio, player, lyrics, generation, prefs,
     );
 }
 
@@ -3531,6 +3870,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let track = saved.queue[saved.index].clone();
         let saved_actual_quality = saved.actual_quality.clone();
         let saved_requested_quality = saved.requested_quality.clone();
+        let saved_mode = saved.mode;
+        let saved_original_queue = saved.original_queue.clone();
         let resume_position = if saved.position.is_finite() {
             saved.position.max(0.0)
         } else {
@@ -3540,7 +3881,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "info",
             "restore",
             &format!(
-                "id={} title={} index={} position={resume_position:.1}s quality={} requested={}",
+                "id={} title={} index={} position={resume_position:.1}s quality={} requested={} mode={:?}",
                 track.id,
                 track.name,
                 saved.index,
@@ -3553,7 +3894,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "-"
                 } else {
                     saved_requested_quality.as_str()
-                }
+                },
+                saved_mode
             ),
         );
         if let Ok(mut quality) = current_quality_slot().lock() {
@@ -3562,10 +3904,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if let Ok(mut player) = player.lock() {
             player.queue = saved.queue;
+            player.original_queue = if saved_original_queue.is_empty() {
+                player.queue.clone()
+            } else {
+                saved_original_queue
+            };
             player.index = saved.index;
             player.current = Some(track.clone());
             player.resume_position = resume_position;
+            player.mode = saved_mode;
         }
+        ui.set_play_mode_label(saved_mode.label().into());
         let restored_quality = if !saved_actual_quality.is_empty() {
             saved_actual_quality
         } else if !saved_requested_quality.is_empty() {
@@ -3639,12 +3988,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if ui.get_current_id().as_str() != restored_id.as_str() {
                             return;
                         }
-                        if let Some(image) = image {
-                            ui.set_current_cover_image(Image::from_rgba8(image));
-                        }
-                        if let Some(backdrop) = backdrop {
-                            ui.set_current_backdrop(Image::from_rgba8(backdrop));
-                        }
+                        apply_current_art(ui, &restored_id, image, backdrop);
                     });
                 }
             });
@@ -3815,6 +4159,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = audio.tx.send(AudioCmd::Stop { token: request });
                 if let Ok(mut player) = player.lock() {
                     player.queue.clear();
+                    player.original_queue.clear();
                     player.index = 0;
                     player.current = None;
                     player.resume_position = 0.0;
@@ -3869,7 +4214,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ui.set_lyrics(ModelRc::from(Rc::new(VecModel::from(
                         Vec::<LyricItem>::new(),
                     ))));
-                    ui.set_lyric_index(0);
+                    ui.set_lyric_index(-1);
                     ui.set_playing(false);
                     ui.set_loading(false);
                     ui.set_progress(0.0);
@@ -5044,12 +5389,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .iter()
                 .position(|item| item.id == track.id)
                 .unwrap_or(0);
-            if let Ok(mut player) = player.lock() {
-                player.queue = context;
-                player.index = index;
-                player.current = Some(track.clone());
-                player.resume_position = 0.0;
-            }
+            let Some(track) = set_player_queue(&player, context, index) else {
+                return;
+            };
             start_track(
                 &runtime,
                 state.clone(),
@@ -5092,12 +5434,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .iter()
                 .position(|item| item.id == track.id)
                 .unwrap_or(0);
-            if let Ok(mut player) = player.lock() {
-                player.queue = context;
-                player.index = index;
-                player.current = Some(track.clone());
-                player.resume_position = 0.0;
-            }
+            let Some(track) = set_player_queue(&player, context, index) else {
+                return;
+            };
             start_track(
                 &runtime,
                 state.clone(),
@@ -5865,7 +6204,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let generation = generation.clone();
         let prefs = prefs.clone();
         ui.on_play_detail_shuffle(move || {
-            use rand::seq::SliceRandom;
             let mut tracks = catalog
                 .lock()
                 .map(|catalog| catalog.detail.clone())
@@ -5880,6 +6218,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 return;
             }
+            let original = tracks.clone();
             tracks.shuffle(&mut rand::thread_rng());
             let first = tracks[0].clone();
             {
@@ -5887,6 +6226,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return;
                 };
                 player.queue = tracks;
+                player.original_queue = original;
                 player.index = 0;
                 player.current = Some(first.clone());
                 player.resume_position = 0.0;
@@ -6031,6 +6371,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     {
+        let weak = weak.clone();
+        let player = player.clone();
+        ui.on_cycle_play_mode(move || {
+            let next = player
+                .lock()
+                .map(|player| player.mode.next())
+                .unwrap_or_default();
+            if let Some(mode) = set_play_mode(&player, next) {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_play_mode_label(mode.label().into());
+                    refresh_queue_ui(&ui, &player);
+                    set_status_temp(
+                        &ui,
+                        format!("播放模式：{}", mode.label()),
+                        Duration::from_millis(1600),
+                    );
+                }
+            }
+        });
+    }
+
+    {
         let runtime = runtime.clone();
         let state = state.clone();
         let weak = weak.clone();
@@ -6040,8 +6402,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let generation = generation.clone();
         let prefs = prefs.clone();
         ui.on_next(move || {
-            play_relative(
-                1,
+            play_next_manual(
                 &runtime,
                 &state,
                 &weak,
@@ -6064,8 +6425,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let generation = generation.clone();
         let prefs = prefs.clone();
         ui.on_prev(move || {
-            play_relative(
-                -1,
+            play_prev_manual(
                 &runtime,
                 &state,
                 &weak,
@@ -6224,8 +6584,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let prefs = prefs.clone();
         let seek_preview = seek_preview.clone();
         let mut last_audio_error: Option<String> = None;
+        let mut hidden_ticks: u32 = 0;
         let timer = Timer::default();
-        timer.start(TimerMode::Repeated, Duration::from_millis(400), move || {
+        timer.start(TimerMode::Repeated, Duration::from_millis(120), move || {
             let Some(ui) = weak.upgrade() else { return };
 
             match media::take_command() {
@@ -6239,8 +6600,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &generation,
                     &prefs,
                 ),
-                Some(media::MediaCommand::Next) => play_relative(
-                    1,
+                Some(media::MediaCommand::Next) => play_next_manual(
                     &runtime,
                     &state,
                     &weak,
@@ -6250,8 +6610,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &generation,
                     &prefs,
                 ),
-                Some(media::MediaCommand::Previous) => play_relative(
-                    -1,
+                Some(media::MediaCommand::Previous) => play_prev_manual(
                     &runtime,
                     &state,
                     &weak,
@@ -6336,8 +6695,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Ok(mut snap) = audio.snapshot.lock() {
                         snap.ended = false;
                     }
-                    play_relative(
-                        1,
+                    play_next_natural(
                         &runtime,
                         &state,
                         &weak,
@@ -6349,13 +6707,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
                 return;
-            }
-            if snapshot.duration > 0.5 {
-                let current = ui.get_duration();
-                if (current - snapshot.duration).abs() > 0.5 {
-                    ui.set_duration(snapshot.duration);
-                    ui.set_duration_text(format_clock(snapshot.duration).into());
-                }
             }
             if let Some(error) = snapshot.error.clone() {
                 if last_audio_error.as_deref() != Some(error.as_str()) {
@@ -6382,36 +6733,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 set_status_temp(&ui, error, Duration::from_millis(3200));
             }
-            if (snapshot.loaded || snapshot.ended) && !hold_position {
-                let duration = ui.get_duration().max(0.01);
-                ui.set_progress(display_position.min(duration));
-                ui.set_position_text(format_clock(display_position).into());
+            let player_surface = ui.get_player_open() || ui.get_lyrics_mode();
+            if player_surface {
+                hidden_ticks = 0;
+            } else {
+                hidden_ticks = hidden_ticks.wrapping_add(1);
             }
-            if snapshot.loaded {
-                if ui.get_status_text().as_str() == "正在加载音源…" {
-                    ui.set_status_text("".into());
-                }
-                ui.set_loading(false);
-            } else if snapshot.ended {
-                ui.set_loading(false);
-            }
-            ui.set_playing(snapshot.playing);
-            if snapshot.loaded || snapshot.ended {
-                let lines = lyrics
-                    .lock()
-                    .ok()
-                    .map(|lines| lines.clone())
-                    .unwrap_or_default();
-                if !lines.is_empty() {
-                    let mut index = 0;
-                    for (i, line) in lines.iter().enumerate() {
-                        if line.time as f32 <= display_position {
-                            index = i;
-                        }
+            let live = player_surface || hidden_ticks % 4 == 0;
+            if live {
+                if snapshot.duration > 0.5 {
+                    let current = ui.get_duration();
+                    if (current - snapshot.duration).abs() > 0.5 {
+                        ui.set_duration(snapshot.duration);
+                        ui.set_duration_text(format_clock(snapshot.duration).into());
                     }
+                }
+                if (snapshot.loaded || snapshot.ended) && !hold_position {
+                    let duration = ui.get_duration().max(0.01);
+                    ui.set_progress(display_position.min(duration));
+                    ui.set_position_text(format_clock(display_position).into());
+                }
+                if snapshot.loaded {
+                    if ui.get_status_text().as_str() == "正在加载音源…" {
+                        ui.set_status_text("".into());
+                    }
+                    ui.set_loading(false);
+                } else if snapshot.ended {
+                    ui.set_loading(false);
+                }
+                ui.set_playing(snapshot.playing);
+                if snapshot.loaded || snapshot.ended {
+                    let index = lyrics
+                        .lock()
+                        .ok()
+                        .and_then(|lines| lyric_index_at(&lines, display_position))
+                        .map(|index| index as i32)
+                        .unwrap_or(-1);
                     let previous = ui.get_lyric_index();
-                    ui.set_lyric_index(index as i32);
-                    if index as i32 != previous && ui.get_lyric_follow() {
+                    ui.set_lyric_index(index);
+                    if index != previous && ui.get_lyric_follow() {
                         ui.set_lyric_scroll_y(ui.get_lyric_target_y());
                     }
                 }
@@ -6438,8 +6798,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Ok(mut snap) = audio.snapshot.lock() {
                     snap.ended = false;
                 }
-                play_relative(
-                    1,
+                play_next_natural(
                     &runtime,
                     &state,
                     &weak,
@@ -6538,7 +6897,85 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{detail_share_url, playlist_id_from_input, quality_label};
+    use super::{
+        detail_share_url, lyric_index_at, manual_next_index, manual_prev_index, natural_next_index,
+        playlist_id_from_input, quality_label, PlayMode,
+    };
+    use crate::netease::LyricLine;
+
+    fn lyric(time: f64, text: &str) -> LyricLine {
+        LyricLine {
+            time,
+            text: text.to_string(),
+            translation: None,
+        }
+    }
+
+    #[test]
+    fn queue_modes_advance_and_stop_at_the_right_boundaries() {
+        assert_eq!(natural_next_index(3, 5, PlayMode::Sequential), Some(4));
+        assert_eq!(natural_next_index(4, 5, PlayMode::Sequential), None);
+        assert_eq!(natural_next_index(4, 5, PlayMode::Loop), Some(0));
+        assert_eq!(natural_next_index(4, 5, PlayMode::Single), Some(4));
+        assert_eq!(natural_next_index(4, 5, PlayMode::Shuffle), Some(0));
+        assert_eq!(natural_next_index(4, 1, PlayMode::Sequential), None);
+        assert_eq!(natural_next_index(4, 1, PlayMode::Loop), Some(0));
+        assert_eq!(natural_next_index(4, 0, PlayMode::Single), None);
+    }
+
+    #[test]
+    fn manual_next_ignores_single_repeat() {
+        assert_eq!(manual_next_index(4, 5, PlayMode::Single), None);
+        assert_eq!(manual_next_index(4, 5, PlayMode::Loop), Some(0));
+        assert_eq!(manual_next_index(4, 5, PlayMode::Sequential), None);
+        assert_eq!(manual_next_index(5, 5, PlayMode::Shuffle), Some(0));
+    }
+
+    #[test]
+    fn manual_previous_stops_on_first_track_in_sequential_mode() {
+        assert_eq!(manual_prev_index(0, 5, PlayMode::Sequential), None);
+        assert_eq!(manual_prev_index(0, 5, PlayMode::Single), None);
+        assert_eq!(manual_prev_index(0, 5, PlayMode::Loop), Some(4));
+        assert_eq!(manual_prev_index(0, 5, PlayMode::Shuffle), Some(4));
+        assert_eq!(manual_prev_index(3, 5, PlayMode::Sequential), Some(2));
+    }
+
+    #[test]
+    fn play_mode_cycles_four_states() {
+        let mut mode = PlayMode::Sequential;
+        let mut labels = Vec::new();
+        for _ in 0..4 {
+            labels.push(mode.label());
+            mode = mode.next();
+        }
+        assert_eq!(labels, vec!["顺序", "列表循环", "单曲循环", "随机"]);
+        assert_eq!(mode, PlayMode::Sequential);
+    }
+
+    #[test]
+    fn lyric_index_is_none_before_the_first_line() {
+        let lines = vec![lyric(20.0, "first"), lyric(40.0, "second")];
+        assert_eq!(lyric_index_at(&lines, 0.0), None);
+        assert_eq!(lyric_index_at(&lines, 19.9), None);
+        assert_eq!(lyric_index_at(&lines, 20.0), Some(0));
+        assert_eq!(lyric_index_at(&lines, 39.0), Some(0));
+        assert_eq!(lyric_index_at(&lines, 40.0), Some(1));
+        assert_eq!(lyric_index_at(&lines, 99.0), Some(1));
+        assert_eq!(lyric_index_at(&[], 1.0), None);
+    }
+
+    #[test]
+    fn lyric_index_uses_the_last_duplicate_timestamp_and_recomputes_backwards() {
+        let lines = vec![
+            lyric(10.0, "first"),
+            lyric(20.0, "duplicate-a"),
+            lyric(20.0, "duplicate-b"),
+            lyric(30.0, "last"),
+        ];
+        assert_eq!(lyric_index_at(&lines, 20.0), Some(2));
+        assert_eq!(lyric_index_at(&lines, 25.0), Some(2));
+        assert_eq!(lyric_index_at(&lines, 12.0), Some(0));
+    }
 
     #[test]
     fn quality_label_does_not_claim_extreme_for_unknown_levels() {
