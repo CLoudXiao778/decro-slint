@@ -1706,19 +1706,17 @@ fn normalized_info_text(text: &str) -> String {
 fn is_hard_credit(text: &str) -> bool {
     let text = text.trim_start();
     let lower = text.to_ascii_lowercase();
-    for keyword in HARD_CREDIT_KEYWORDS {
-        let (rest, matched) = if keyword.is_ascii() {
-            let keyword = keyword.to_ascii_lowercase();
-            (lower.strip_prefix(keyword.as_str()), true)
+    for keyword in HARD_CREDIT_KEYWORDS.iter().copied() {
+        let rest = if keyword.is_ascii() {
+            let lower_keyword = keyword.to_ascii_lowercase();
+            lower.strip_prefix(lower_keyword.as_str())
         } else {
-            (text.strip_prefix(keyword), true)
+            text.strip_prefix(keyword)
         };
-        if matched {
-            if let Some(rest) = rest {
-                let rest = rest.trim_start();
-                if rest.starts_with(':') || rest.starts_with('：') {
-                    return true;
-                }
+        if let Some(rest) = rest {
+            let rest = rest.trim_start();
+            if rest.starts_with(':') || rest.starts_with('：') {
+                return true;
             }
         }
     }
@@ -1735,7 +1733,7 @@ fn is_weak_credit(text: &str) -> bool {
     }
     WEAK_CREDIT_MARKERS
         .iter()
-        .any(|marker| lower.starts_with(marker))
+        .any(|marker| lower.starts_with(*marker))
 }
 
 fn split_title_artist(text: &str) -> Option<(&str, &str)> {

@@ -856,13 +856,17 @@ component SeekBar inherits Rectangle {
     tap := TouchArea {
         pointer-event(event) => {
             if (event.kind == PointerEventKind.down) {
-                root.seeking = true;
-                root.seek-preview(root.maximum * max(0, min(1, tap.mouse-x / self.width)));
+                if (event.button == PointerEventButton.left) {
+                    root.seeking = true;
+                    root.seek-preview(root.maximum * max(0, min(1, tap.mouse-x / self.width)));
+                }
             } else if (event.kind == PointerEventKind.move && tap.pressed) {
                 root.seek-preview(root.maximum * max(0, min(1, tap.mouse-x / self.width)));
             } else if (event.kind == PointerEventKind.up) {
-                root.seek-commit(root.maximum * max(0, min(1, tap.mouse-x / self.width)));
-                root.seeking = false;
+                if (root.seeking) {
+                    root.seek-commit(root.maximum * max(0, min(1, tap.mouse-x / self.width)));
+                    root.seeking = false;
+                }
             } else if (event.kind == PointerEventKind.cancel) {
                 root.seeking = false;
             }
