@@ -962,18 +962,20 @@ component LyricView inherits Flickable {
                 horizontal-stretch: 1;
                 text: line.text;
                 color: index == root.current ? #ffffff : #ffffffd9;
-                font-size: index == root.current ? (line.long ? 27px : 38px) : 23px;
+                font-size: index == root.current ? (line.long ? 24px : 38px) : 23px;
                 font-weight: index == root.current ? 700 : 400;
                 horizontal-alignment: center;
                 wrap: index == root.current && line.long ? word-wrap : no-wrap;
                 overflow: elide;
                 animate color { duration: 180ms; }
             }
-            if line.translation != "" && root.show-translation && !(index == root.current && line.long) : Text {
+            // Long lines keep their translation; they only get a smaller main
+            // and translation size so a two-line wrap still fits the row.
+            if line.translation != "" && root.show-translation : Text {
                 horizontal-stretch: 1;
                 text: line.translation;
                 color: index == root.current ? #ffffffa8 : #ffffffb8;
-                font-size: index == root.current ? 15px : 12px;
+                font-size: index == root.current ? (line.long ? 12px : 15px) : 12px;
                 horizontal-alignment: center;
                 overflow: elide;
                 animate color { duration: 180ms; }
@@ -1087,6 +1089,7 @@ export component AppWindow inherits Window {
     in property <string> search-query: "";
     in property <string> search-lyric-query: "";
     in property <bool> search-loading;
+    in property <bool> search-has-origin;
     in-out property <int> search-focus-tick;
     private property <bool> search-active: !root.search-text.is-empty
         && !root.search-loading
@@ -1181,6 +1184,8 @@ export component AppWindow inherits Window {
     callback close-login();
     callback logout();
     callback nav(string);
+    callback open-search();
+    callback back-search();
     callback search(string, string);
     callback library-search(string);
     callback open-playlist(string);
@@ -1292,6 +1297,8 @@ export component AppWindow inherits Window {
                     clicked => {
                         if root.page == "detail" {
                             root.back-detail();
+                        } else if root.page == "search" && root.search-has-origin {
+                            root.back-search();
                         } else if root.page != "home" {
                             root.nav("home");
                         }
@@ -1326,7 +1333,7 @@ export component AppWindow inherits Window {
                     }
                     search-trigger-tap := TouchArea {
                         clicked => {
-                            if root.page != "search" { root.nav("search"); }
+                            root.open-search();
                             root.search-focus-tick += 1;
                         }
                     }

@@ -145,6 +145,75 @@ struct DetailEntry {
     scroll: f32,
 }
 
+/// Page that opened the search page, plus enough detail identity to restore a
+/// detail page when search was entered from it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SearchOrigin {
+    page: String,
+    detail_kind: String,
+    detail_id: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchEntryAction {
+    Open,
+    ClosePlayer,
+    FocusOnly,
+}
+
+/// Even when the search page is already underneath the player overlay, the
+/// titlebar search box must close the overlay. A bare search page only focuses
+/// the field so it never cancels an in-flight request.
+fn search_entry_action(page: &str, player_visible: bool) -> SearchEntryAction {
+    if page == "search" && player_visible {
+        SearchEntryAction::ClosePlayer
+    } else if page == "search" {
+        SearchEntryAction::FocusOnly
+    } else {
+        SearchEntryAction::Open
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SearchBackAction {
+    Page(String),
+    Detail { kind: String, id: String },
+    Home,
+}
+
+fn search_origin_from_page(page: &str, detail_kind: &str, detail_id: &str) -> Option<SearchOrigin> {
+    if page.is_empty() || page == "search" {
+        None
+    } else {
+        Some(SearchOrigin {
+            page: page.to_string(),
+            detail_kind: detail_kind.to_string(),
+            detail_id: detail_id.to_string(),
+        })
+    }
+}
+
+fn search_back_action(origin: Option<&SearchOrigin>) -> SearchBackAction {
+    let Some(origin) = origin else {
+        return SearchBackAction::Home;
+    };
+    if origin.page == "detail"
+        && !origin.detail_kind.is_empty()
+        && !origin.detail_id.is_empty()
+        && origin.detail_kind != "daily"
+    {
+        return SearchBackAction::Detail {
+            kind: origin.detail_kind.clone(),
+            id: origin.detail_id.clone(),
+        };
+    }
+    if origin.page.is_empty() || origin.page == "search" || origin.page == "detail" {
+        SearchBackAction::Home
+    } else {
+        SearchBackAction::Page(origin.page.clone())
+    }
+}
+
 #[derive(Clone)]
 struct DetailHeaderEntry {
     kind: String,
@@ -1828,6 +1897,32 @@ fn ended_is_natural(snapshot: &AudioSnapshot) -> bool {
     audio_buffer::natural_end(snapshot.position, duration)
 }
 
+const LYRIC_LONG_COLUMNS: usize = 44;
+
+/// Approximate display width in character cells. CJK glyphs take about twice
+/// the width of ASCII glyphs at the same font size.
+fn lyric_display_columns(text: &str) -> usize {
+    text.chars()
+        .map(|character| if character.is_ascii() { 1 } else { 2 })
+        .sum()
+}
+
+/// A line is "long" only when it would not comfortably fit the lyric stage at
+/// the current 38px size. The old 24-character count marked ordinary English
+/// sentences long, which also hid their translation on the current row.
+fn lyric_is_long(text: &str) -> bool {
+    lyric_display_columns(text) > LYRIC_LONG_COLUMNS
+}
+
+fn lyric_item_for_ui(line: &netease::LyricLine) -> LyricItem {
+    LyricItem {
+        time: line.time as f32,
+        text: line.text.clone().into(),
+        translation: line.translation.clone().unwrap_or_default().into(),
+        long: lyric_is_long(&line.text),
+    }
+}
+
 /// Index of the lyric line that should be highlighted at `position`.
 /// Returns `None` before the first line (so the intro does not highlight the
 /// first credit/lyric) and picks the last line for duplicate timestamps.
@@ -3029,15 +3124,7 @@ fn start_track(
                         long: false,
                     }]
                 } else {
-                    lines
-                        .iter()
-                        .map(|line| LyricItem {
-                            time: line.time as f32,
-                            text: line.text.clone().into(),
-                            translation: line.translation.clone().unwrap_or_default().into(),
-                            long: line.text.chars().count() > 24,
-                        })
-                        .collect()
+                    lines.iter().map(lyric_item_for_ui).collect()
                 };
                 let initial_index = lyric_index_at(&lines, ui.get_progress())
                     .map(|index| index as i32)
@@ -4232,6 +4319,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let detail_history = Arc::new(Mutex::new(Vec::<DetailEntry>::new()));
     let detail_back_target = Arc::new(Mutex::new(None::<DetailEntry>));
     let last_detail_target = Arc::new(Mutex::new(None::<(String, String)>));
+    let search_origin = Arc::new(Mutex::new(None::<SearchOrigin>));
     let prefs = Arc::new(Mutex::new(load_prefs()));
     let snapshot = prefs
         .lock()
@@ -5137,6 +5225,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let catalog = catalog.clone();
         let detail_history = detail_history.clone();
         let detail_back_target = detail_back_target.clone();
+        let search_origin = search_origin.clone();
         let search_generation = search_generation.clone();
         let detail_generation = detail_generation.clone();
         ui.on_nav(move |page| {
@@ -5153,6 +5242,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let logged_in = weak.upgrade().map(|ui| ui.get_logged_in()).unwrap_or(false);
             if let Some(ui) = weak.upgrade() {
+                let current_page = ui.get_page().to_string();
+                if page == "search" && current_page != "search" {
+                    let detail_kind = if current_page == "detail" {
+                        ui.get_detail_kind().to_string()
+                    } else {
+                        String::new()
+                    };
+                    let detail_id = if current_page == "detail" {
+                        ui.get_detail_id().to_string()
+                    } else {
+                        String::new()
+                    };
+                    let origin = search_origin_from_page(&current_page, &detail_kind, &detail_id);
+                    let has_origin = origin.is_some();
+                    if let Ok(mut slot) = search_origin.lock() {
+                        *slot = origin;
+                    }
+                    ui.set_search_has_origin(has_origin);
+                } else if current_page == "search" && page != "search" {
+                    if let Ok(mut slot) = search_origin.lock() {
+                        *slot = None;
+                    }
+                    ui.set_search_has_origin(false);
+                }
                 // The full player sits above the page area, so a nav action
                 // from the titlebar (search/settings/explore/home) would
                 // otherwise switch the page underneath it and leave the user
@@ -5184,6 +5297,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(ui) = weak.upgrade() {
                     ui.set_cover_cache_limit_mb(cover_cache::limit_mb() as i32);
                     ui.set_cover_cache_status(cover_cache::status_text().into());
+                }
+            }
+        });
+    }
+
+    {
+        let weak = weak.clone();
+        ui.on_open_search(move || {
+            if let Some(ui) = weak.upgrade() {
+                match search_entry_action(ui.get_page().as_str(), ui.get_player_visible()) {
+                    SearchEntryAction::Open => ui.invoke_nav("search".into()),
+                    SearchEntryAction::ClosePlayer => ui.invoke_close_player(),
+                    SearchEntryAction::FocusOnly => {}
                 }
             }
         });
@@ -6199,6 +6325,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             });
+        });
+    }
+
+    {
+        let weak = weak.clone();
+        let search_origin = search_origin.clone();
+        ui.on_back_search(move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            let origin = search_origin.lock().ok().and_then(|mut slot| slot.take());
+            match search_back_action(origin.as_ref()) {
+                SearchBackAction::Detail { kind, id } => {
+                    // Keep the origin while the detail page is on screen so
+                    // detail -> search -> back can still return to the page
+                    // that originally opened search.
+                    if let Ok(mut slot) = search_origin.lock() {
+                        *slot = origin;
+                    }
+                    ui.set_search_has_origin(true);
+                    match kind.as_str() {
+                        "playlist" => ui.invoke_open_playlist(id.into()),
+                        "artist" => ui.invoke_open_artist(id.into()),
+                        "album" => ui.invoke_open_album(id.into()),
+                        _ => {
+                            ui.set_search_has_origin(false);
+                            if let Ok(mut slot) = search_origin.lock() {
+                                *slot = None;
+                            }
+                            ui.invoke_nav("home".into());
+                        }
+                    }
+                }
+                SearchBackAction::Page(page) => {
+                    ui.set_search_has_origin(false);
+                    ui.invoke_nav(page.into());
+                }
+                SearchBackAction::Home => {
+                    ui.set_search_has_origin(false);
+                    ui.invoke_nav("home".into());
+                }
+            }
         });
     }
 
@@ -8199,10 +8367,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::{
         commit_detail_navigation, cover_url, detail_share_url, filter_library_playlists,
-        filter_library_tracks, lyric_index_at, manual_next_index, manual_prev_index,
-        natural_next_index, playlist_id_from_input, qr_countdown_text, qr_poll_should_continue,
-        qr_retry_delay, quality_label, set_queue_source, take_back_target, take_pending_report,
-        DetailEntry, PlayMode, PlayReport, Player,
+        filter_library_tracks, lyric_index_at, lyric_is_long, lyric_item_for_ui, manual_next_index,
+        manual_prev_index, natural_next_index, playlist_id_from_input, qr_countdown_text,
+        qr_poll_should_continue, qr_retry_delay, quality_label, search_back_action,
+        search_entry_action, search_origin_from_page, set_queue_source, take_back_target,
+        take_pending_report, DetailEntry, PlayMode, PlayReport, Player, SearchBackAction,
+        SearchEntryAction, SearchOrigin,
     };
     use crate::netease::{LyricLine, PlaylistDto, TrackDto};
     use std::sync::{Arc, Mutex};
@@ -8231,6 +8401,82 @@ mod tests {
             crate::cover_cache::file_name(&cover_url(source, 256), "png"),
             crate::cover_cache::file_name(&cover_url(source, 256), "png")
         );
+    }
+
+    #[test]
+    fn search_entry_opens_from_every_page_and_refocuses_on_search() {
+        for page in [
+            "home",
+            "library",
+            "detail",
+            "recent",
+            "recommend",
+            "explore",
+            "settings",
+            "",
+        ] {
+            assert_eq!(
+                search_entry_action(page, false),
+                SearchEntryAction::Open,
+                "page={page}"
+            );
+            assert_eq!(
+                search_entry_action(page, true),
+                SearchEntryAction::Open,
+                "page={page}"
+            );
+        }
+        assert_eq!(
+            search_entry_action("search", false),
+            SearchEntryAction::FocusOnly
+        );
+        assert_eq!(
+            search_entry_action("search", true),
+            SearchEntryAction::ClosePlayer
+        );
+    }
+
+    #[test]
+    fn search_back_returns_to_the_page_that_opened_it() {
+        for page in [
+            "home",
+            "library",
+            "recent",
+            "recommend",
+            "explore",
+            "settings",
+        ] {
+            let origin = search_origin_from_page(page, "", "").unwrap();
+            assert_eq!(origin.page, page);
+            assert_eq!(
+                search_back_action(Some(&origin)),
+                SearchBackAction::Page(page.to_string())
+            );
+        }
+        assert_eq!(search_origin_from_page("search", "", ""), None);
+        assert_eq!(search_back_action(None), SearchBackAction::Home);
+    }
+
+    #[test]
+    fn search_back_restores_detail_and_falls_back_for_daily() {
+        let playlist = SearchOrigin {
+            page: "detail".into(),
+            detail_kind: "playlist".into(),
+            detail_id: "42".into(),
+        };
+        assert_eq!(
+            search_back_action(Some(&playlist)),
+            SearchBackAction::Detail {
+                kind: "playlist".to_string(),
+                id: "42".to_string(),
+            }
+        );
+        let daily = SearchOrigin {
+            page: "detail".into(),
+            detail_kind: "daily".into(),
+            detail_id: "daily".into(),
+        };
+        assert_eq!(search_back_action(Some(&daily)), SearchBackAction::Home);
     }
 
     #[test]
@@ -8272,6 +8518,33 @@ mod tests {
         }
         assert_eq!(labels, vec!["顺序", "列表循环", "单曲循环", "随机"]);
         assert_eq!(mode, PlayMode::Sequential);
+    }
+
+    #[test]
+    fn long_lyrics_keep_their_translation() {
+        let screenshot_line = LyricLine {
+            time: 1.0,
+            text: "It's only gonna hurt too much".to_string(),
+            translation: Some("只会伤得太深".to_string()),
+        };
+        assert!(!lyric_is_long(&screenshot_line.text));
+        let item = lyric_item_for_ui(&screenshot_line);
+        assert!(!item.long);
+        assert_eq!(item.translation.as_str(), "只会伤得太深");
+
+        let long_text = "a".repeat(45);
+        assert!(lyric_is_long(&long_text));
+        let long_line = LyricLine {
+            time: 2.0,
+            text: long_text,
+            translation: Some("长句译文".to_string()),
+        };
+        let item = lyric_item_for_ui(&long_line);
+        assert!(item.long);
+        assert_eq!(item.translation.as_str(), "长句译文");
+
+        assert!(!lyric_is_long(&"好".repeat(22)));
+        assert!(lyric_is_long(&"好".repeat(23)));
     }
 
     #[test]
