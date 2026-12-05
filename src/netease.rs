@@ -2023,7 +2023,7 @@ pub async fn resolve_song_url(
 mod tests {
     use super::{filter_info_lines, parse_lrc};
 
-    fn lines(items: &[(f64, &str)]) -> Vec<(f64, String)> {
+    fn mk_lines(items: &[(f64, &str)]) -> Vec<(f64, String)> {
         items
             .iter()
             .map(|(time, text)| (*time, (*text).to_string()))
@@ -2069,7 +2069,7 @@ mod tests {
 
     #[test]
     fn lrc_filters_head_credits_but_keeps_interior_production_line() {
-        let mut lines = lines(&[
+        let mut lines = mk_lines(&[
             (0.0, "作词 : 周杰伦"),
             (1.0, "作曲 : 周杰伦"),
             (2.0, "编曲 : 钟兴民"),
@@ -2088,7 +2088,7 @@ mod tests {
 
     #[test]
     fn lrc_filters_title_line_and_tail_copyright() {
-        let mut lines = lines(&[
+        let mut lines = mk_lines(&[
             (0.0, "晴天 - 周杰伦"),
             (1.0, "作词 : 周杰伦"),
             (2.0, "作曲 : 周杰伦"),
@@ -2102,14 +2102,14 @@ mod tests {
 
     #[test]
     fn lrc_requires_both_title_sides_to_match() {
-        let mut lines = lines(&[(0.0, "晴天"), (1.0, "晴天 - 某翻唱歌手"), (2.0, "故事")]);
+        let mut lines = mk_lines(&[(0.0, "晴天"), (1.0, "晴天 - 某翻唱歌手"), (2.0, "故事")]);
         filter_info_lines(&mut lines, "晴天", "周杰伦");
         assert_eq!(lines.len(), 3);
     }
 
     #[test]
     fn lrc_keeps_weak_english_block_without_hard_anchor() {
-        let mut lines = lines(&[
+        let mut lines = mk_lines(&[
             (0.0, "Produced by the pain"),
             (1.0, "I keep moving on"),
             (2.0, "Written by the night"),
@@ -2120,7 +2120,7 @@ mod tests {
 
     #[test]
     fn lrc_filters_english_credits_after_a_hard_anchor() {
-        let mut lines = lines(&[
+        let mut lines = mk_lines(&[
             (0.0, "作词 : 周杰伦"),
             (1.0, "Written by Jay Chou"),
             (2.0, "Produced by Someone"),
@@ -2133,7 +2133,7 @@ mod tests {
 
     #[test]
     fn lrc_keeps_body_credit_words() {
-        let mut lines = lines(&[
+        let mut lines = mk_lines(&[
             (0.0, "作词 : 周杰伦"),
             (1.0, "故事的小黄花"),
             (2.0, "Written by the pain"),

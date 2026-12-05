@@ -478,10 +478,11 @@ fn spawn_audio() -> AudioHandle {
         #[cfg(windows)]
         let mut next_output_check = Instant::now();
         loop {
-            let command = deferred
-                .pop_front()
-                .map(Ok)
-                .unwrap_or_else(|| rx.recv_timeout(Duration::from_millis(120)));
+            let command: Result<AudioCmd, mpsc::RecvTimeoutError> =
+                match deferred.pop_front() {
+                    Some(command) => Ok(command),
+                    None => rx.recv_timeout(Duration::from_millis(120)),
+                };
             match command {
                 Ok(AudioCmd::Load {
                     path,
