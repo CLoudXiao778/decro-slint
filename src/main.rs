@@ -102,8 +102,15 @@ struct PlayReport {
 }
 
 fn take_pending_report(player: &mut Player, token: u64) -> Option<PlayReport> {
+    if player
+        .pending_report
+        .as_ref()
+        .is_some_and(|pending| pending.token != token)
+    {
+        return None;
+    }
     let pending = player.pending_report.take()?;
-    if pending.token != token || pending.instance == player.reported_instance {
+    if pending.instance == player.reported_instance {
         return None;
     }
     player.reported_instance = pending.instance;
@@ -7434,7 +7441,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let report = player
                     .lock()
                     .ok()
-                    .and_then(|mut player| take_pending_report(&mut player, current_token));
+                    .and_then(|mut player| take_pending_report(&mut *player, current_token));
                 if let Some(report) = report {
                     {
                         let report_state = state.clone();

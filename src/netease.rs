@@ -2220,7 +2220,10 @@ mod tests {
                 "trackIds": [{"id": 123}, {"id": "456"}, 789]
             }
         });
-        assert_eq!(parse_liked_ids(&value), vec!["123", "456", "789"]);
+        assert_eq!(
+            parse_liked_ids(&value),
+            vec!["123".to_string(), "456".to_string(), "789".to_string()]
+        );
     }
 
     #[test]
@@ -2230,6 +2233,9 @@ mod tests {
                 "tracks": [{"id": 11}, {"id": 22}]
             }
         });
-        assert_eq!(parse_liked_ids(&value), vec!["11", "22"]);
+        assert_eq!(
+            parse_liked_ids(&value),
+            vec!["11".to_string(), "22".to_string()]
+        );
     }
 }
