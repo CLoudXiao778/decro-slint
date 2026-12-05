@@ -104,24 +104,19 @@ pub fn merge(
             .map(|cache| cache.recent.clone())
             .unwrap_or_default()
     };
-    let (liked_header, liked_ids) = if fresh.liked_ok {
-        let ids = fresh
-            .liked
-            .as_ref()
-            .map(|liked| liked.tracks.iter().map(|track| track.id.clone()).collect())
-            .unwrap_or_default();
-        let mut header = fresh.liked.clone();
-        if let Some(header) = &mut header {
-            header.tracks.clear();
-        }
-        (header, ids)
+    let mut liked_header = fresh
+        .liked
+        .clone()
+        .or_else(|| previous.and_then(|cache| cache.liked_header.clone()));
+    if let Some(header) = &mut liked_header {
+        header.tracks.clear();
+    }
+    let liked_ids = if fresh.liked_ok {
+        fresh.liked_ids.clone()
     } else {
-        (
-            previous.and_then(|cache| cache.liked_header.clone()),
-            previous
-                .map(|cache| cache.liked_ids.clone())
-                .unwrap_or_default(),
-        )
+        previous
+            .map(|cache| cache.liked_ids.clone())
+            .unwrap_or_default()
     };
     Some(CachedLibrary {
         version: CACHE_VERSION,
@@ -193,11 +188,14 @@ mod tests {
                 Vec::new()
             },
             liked: if liked_ok {
-                let mut liked = playlist("new-liked");
-                liked.tracks = vec![track("liked-2")];
-                Some(liked)
+                Some(playlist("new-liked"))
             } else {
                 None
+            },
+            liked_ids: if liked_ok {
+                vec!["liked-2".to_string()]
+            } else {
+                Vec::new()
             },
             playlists_ok,
             recent_ok,

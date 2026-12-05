@@ -783,6 +783,11 @@ pub async fn maintain_session(state: &AppState) {
             if state.session_epoch() != epoch {
                 return;
             }
+            let current_id = state.account().map(|account| account.user_id);
+            if current_id.as_deref() != Some(account.user_id.as_str()) {
+                save_cached_account(&account);
+                state.set_session(Some(current_cookies(state)), Some(account.clone()));
+            }
             crate::logger::log(
                 "debug",
                 "auth",
@@ -933,6 +938,19 @@ pub fn diagnostic_text(state: &AppState) -> String {
     out
 }
 
+/// Re-read the account profile for an already-authenticated cookie jar. Used
+/// when QR login succeeded but the profile endpoint was temporarily down.
+pub async fn recover_account(state: &AppState) -> Option<Account> {
+    let cookies = current_cookies(state);
+    if !has_auth_cookie(&cookies) {
+        return None;
+    }
+    let account = fetch_account_with_retry(state, &cookies).await?;
+    save_cached_account(&account);
+    state.set_session(Some(cookies), Some(account.clone()));
+    Some(account)
+}
+
 pub async fn qr_login_poll(state: &AppState, key: String) -> Result<QrPoll, String> {
     let _guard = state.qr_poll_lock.lock().await;
     let key_for_call = key.clone();
@@ -974,14 +992,18 @@ pub async fn qr_login_poll(state: &AppState, key: String) -> Result<QrPoll, Stri
                 return Err("登录成功，但未获取到 __csrf，请重试".to_string());
             }
         }
+        // Persist the verified cookies before the profile lookup: the login
+        // itself has succeeded even if the profile endpoint is down.
+        let _ = save_cookies(&cookies);
         let account = fetch_account_with_retry(&state, &cookies)
             .await
-            .or_else(|| account_from_json(&json));
-        let Some(account) = account else {
-            // Do not save a half-valid session or leave the main loop
-            // polling forever when the profile endpoint failed.
-            return Err("扫码成功，但读取账号资料失败，请重试".to_string());
-        };
+            .or_else(|| account_from_json(&json))
+            .or_else(load_cached_account)
+            .unwrap_or_else(|| Account {
+                user_id: String::new(),
+                nickname: "网易云用户".to_string(),
+                avatar_url: String::new(),
+            });
         if state.session_epoch() != epoch {
             return Ok(QrPoll {
                 code,
@@ -989,21 +1011,33 @@ pub async fn qr_login_poll(state: &AppState, key: String) -> Result<QrPoll, Stri
                 account: None,
             });
         }
-        let _ = save_cookies(&cookies);
         mark_refresh_attempt();
         SESSION_EXPIRED.store(false, Ordering::Relaxed);
         REFRESH_PAUSED.store(false, Ordering::Relaxed);
+        if account.user_id.is_empty() {
+            clear_cached_account();
+            crate::logger::log(
+                "warn",
+                "auth",
+                "login cookies saved but profile lookup failed; using placeholder profile",
+            );
+        } else {
+            save_cached_account(&account);
+        }
         crate::logger::log(
             "info",
             "auth",
             &format!(
                 "login ok user_id={} {}",
-                account.user_id,
+                if account.user_id.is_empty() {
+                    "-"
+                } else {
+                    account.user_id.as_str()
+                },
                 cookie_summary(&cookies)
             ),
         );
         state.set_session(Some(cookies), Some(account.clone()));
-        save_cached_account(&account);
         return Ok(QrPoll {
             code,
             message: "登录成功，正在同步你的音乐库".to_string(),

@@ -707,9 +707,11 @@ component SearchField inherits Rectangle {
     in property <string> placeholder: "搜索歌曲、歌手、歌单";
     in property <int> focus-tick: 0;
     callback accepted();
+    callback edited(string);
     public function focus-input() { input.focus(); }
     init => { input.focus(); }
     changed focus-tick => { input.focus(); }
+    changed text => { root.edited(root.text); }
     height: 64px;
     border-radius: 32px;
     background: Theme.surface;
@@ -1043,6 +1045,10 @@ export component AppWindow inherits Window {
     in property <int> library-playlists-total: 0;
     in-out property <bool> library-playlists-expanded;
     in property <[TrackItem]> library-tracks;
+    in property <PlaylistItem> library-liked;
+    in property <bool> library-liked-ready;
+    in-out property <string> library-search-text: "";
+    in property <bool> library-search-empty;
     in property <[TrackItem]> detail-tracks;
     in property <string> detail-title: "";
     in property <string> detail-meta: "";
@@ -1055,6 +1061,7 @@ export component AppWindow inherits Window {
     in property <string> detail-kind: "";
     in property <string> detail-id: "";
     in property <string> detail-origin: "home";
+    in property <bool> detail-load-failed;
     in-out property <bool> detail-more-open;
     in-out property <string> detail-track-menu-id: "";
     in-out property <string> detail-track-menu-text: "";
@@ -1105,6 +1112,8 @@ export component AppWindow inherits Window {
     in property <bool> playing;
     in property <bool> loading;
     in property <string> play-mode-label: "顺序";
+    in-out property <float> lyrics-panel-opacity: 1;
+    animate lyrics-panel-opacity { duration: 180ms; easing: ease-out; }
     in property <bool> current-liked;
     in-out property <float> progress;
     in-out property <bool> seeking: false;
@@ -1163,6 +1172,7 @@ export component AppWindow inherits Window {
     callback logout();
     callback nav(string);
     callback search(string, string);
+    callback library-search(string);
     callback open-playlist(string);
     callback toggle-playlist-pin(string);
     callback toggle-library-playlists();
@@ -1176,6 +1186,7 @@ export component AppWindow inherits Window {
     callback open-artist(string);
     callback open-album(string);
     callback back-detail();
+    callback retry-detail();
     callback toggle-subscribe();
     callback open-playlist-dialog(string);
     callback close-playlist-dialog();
@@ -1187,6 +1198,7 @@ export component AppWindow inherits Window {
     callback next();
     callback prev();
     callback cycle-play-mode();
+    callback set-lyrics-mode(bool);
     callback seek(float);
     callback seek-preview(float);
     callback seek-commit(float);
@@ -1210,6 +1222,12 @@ export component AppWindow inherits Window {
     // Page transition is expressed with a soft opacity fade.
     in-out property <float> page-opacity: 1;
     in property <image> ambient-background;
+    in-out property <length> home-scroll-y: 0px;
+    in-out property <length> library-scroll-y: 0px;
+    in-out property <length> search-scroll-y: 0px;
+    in-out property <length> recent-scroll-y: 0px;
+    in-out property <length> recommend-scroll-y: 0px;
+    in-out property <length> detail-scroll-y: 0px;
     in-out property <bool> workspace-hidden;
 
     // Ambient wash, pre-rendered in Rust so scrolling does not evaluate
@@ -1449,6 +1467,7 @@ export component AppWindow inherits Window {
 
                 if root.page == "home" : ScrollView {
                     vertical-stretch: 1;
+                    content-y <=> root.home-scroll-y;
                     VerticalLayout {
                         padding: 30px;
                         padding-bottom: 140px;
@@ -1671,6 +1690,7 @@ export component AppWindow inherits Window {
 
                 if root.page == "library" : ScrollView {
                     vertical-stretch: 1;
+                    content-y <=> root.library-scroll-y;
                     VerticalLayout {
                         padding: 30px;
                         padding-bottom: 140px;
@@ -1708,6 +1728,12 @@ export component AppWindow inherits Window {
                             }
                         }
 
+                        if root.logged-in : SearchField {
+                            text <=> root.library-search-text;
+                            placeholder: "在资料库中搜索歌单或歌曲";
+                            edited(value) => { root.library-search(value); }
+                        }
+
                         if !root.logged-in : Rectangle {
                             height: 88px;
                             border-radius: 16px;
@@ -1732,6 +1758,47 @@ export component AppWindow inherits Window {
                                 Glyph { source: @image-url("../assets/icons/chevron-right.svg"); glyph-size: 16px; tint: Theme.faint; }
                             }
                             library-login-tap := TouchArea { clicked => { root.login-open = true; root.refresh-qr(); } }
+                        }
+
+                        if root.logged-in && root.library-liked-ready : Rectangle {
+                            height: 108px;
+                            border-radius: 20px;
+                            background: Theme.surface;
+                            border-width: 1px;
+                            border-color: Theme.border-soft;
+                            HorizontalLayout {
+                                padding: 14px;
+                                spacing: 16px;
+                                cross-axis-alignment: center;
+                                Rectangle {
+                                    width: 78px; height: 78px; border-radius: 18px;
+                                    background: root.library-liked.tint;
+                                    clip: true;
+                                    Image { width: 100%; height: 100%; source: root.library-liked.cover; image-fit: cover; }
+                                    if root.library-liked.cover.width == 0 : Glyph {
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        source: @image-url("../assets/icons/star.svg");
+                                        glyph-size: 30px;
+                                        tint: #ffffffd9;
+                                    }
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 5px;
+                                    alignment: center;
+                                    Text { text: root.library-liked.title; color: Theme.text; font-size: 19px; font-weight: 700; overflow: elide; }
+                                    Text { text: root.library-liked.meta; color: Theme.muted; font-size: 12px; overflow: elide; }
+                                }
+                                Glyph { source: @image-url("../assets/icons/chevron-right.svg"); glyph-size: 18px; tint: Theme.faint; }
+                            }
+                            liked-card-tap := TouchArea { clicked => { root.open-playlist(root.library-liked.id); } }
+                        }
+
+                        if root.logged-in && root.library-search-empty : Text {
+                            text: "没有匹配的歌单或歌曲。";
+                            color: Theme.faint;
+                            font-size: 12px;
                         }
 
                         if root.logged-in && root.library-playlists.length > 0 : VerticalLayout {
@@ -1805,6 +1872,7 @@ export component AppWindow inherits Window {
 
                 if root.page == "search" : ScrollView {
                     vertical-stretch: 1;
+                    content-y <=> root.search-scroll-y;
                     VerticalLayout {
                         padding: 30px;
                         padding-bottom: 140px;
@@ -1967,6 +2035,7 @@ export component AppWindow inherits Window {
 
                 if root.page == "recent" : ScrollView {
                     vertical-stretch: 1;
+                    content-y <=> root.recent-scroll-y;
                     VerticalLayout {
                         padding: 30px;
                         padding-bottom: 140px;
@@ -2004,6 +2073,7 @@ export component AppWindow inherits Window {
 
                 if root.page == "recommend" : ScrollView {
                     vertical-stretch: 1;
+                    content-y <=> root.recommend-scroll-y;
                     VerticalLayout {
                         padding: 30px;
                         padding-bottom: 140px;
@@ -2036,6 +2106,7 @@ export component AppWindow inherits Window {
 
                 if root.page == "detail" : ScrollView {
                     vertical-stretch: 1;
+                    content-y <=> root.detail-scroll-y;
                     VerticalLayout {
                         padding-bottom: 140px;
                         spacing: 0px;
@@ -2070,6 +2141,13 @@ export component AppWindow inherits Window {
                                 border-width: 1px;
                                 border-color: #ffffff2e;
                                 clicked => { root.back-detail(); }
+                            }
+                            if root.detail-load-failed : PillButton {
+                                x: 72px; y: 23px;
+                                label: "重试";
+                                width: 64px;
+                                on-dark: true;
+                                clicked => { root.retry-detail(); }
                             }
                             if root.detail-kind == "playlist" && root.logged-in : PillButton {
                                 x: parent.width - 132px;
@@ -2834,7 +2912,7 @@ export component AppWindow inherits Window {
                     border-color: #7aa9f033;
                     Text { text: root.current-quality; color: #9fc0f5; font-size: 9px; font-weight: 650; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
                 }
-                if root.lyrics-mode : PillButton { label: "显示封面"; clicked => { root.lyrics-mode = false; } }
+                if root.lyrics-mode : PillButton { label: "显示封面"; clicked => { root.set-lyrics-mode(false); } }
             }
 
             // Body/lyrics get all remaining height; the transport below keeps
@@ -2927,7 +3005,7 @@ export component AppWindow inherits Window {
                             border-color: #ffffff2e;
                             Text { text: "查看歌词"; color: #ffffffd9; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
                         }
-                        cover-tap := TouchArea { clicked => { root.lyrics-mode = true; } }
+                        cover-tap := TouchArea { clicked => { root.set-lyrics-mode(true); } }
                         // The album label sits on top of the full-cover hit area;
                         // clicking it opens the album instead of switching to lyrics.
                         cover-album-tap := TouchArea {
@@ -3070,7 +3148,7 @@ export component AppWindow inherits Window {
                         PillButton {
                             label: "打开歌词";
                             width: 104px;
-                            clicked => { root.lyrics-mode = true; }
+                            clicked => { root.set-lyrics-mode(true); }
                         }
                         Rectangle { horizontal-stretch: 1; }
                     }
@@ -3079,6 +3157,7 @@ export component AppWindow inherits Window {
 
                 if root.lyrics-mode : VerticalLayout {
                 vertical-stretch: 1;
+                opacity: root.lyrics-panel-opacity;
                 padding-top: 8px; padding-left: 100px; padding-right: 100px;
                 spacing: 0px;
                 Text { text: root.current-title; color: #fff; font-size: 40px; font-weight: 700; overflow: elide; }

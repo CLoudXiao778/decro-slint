@@ -56,6 +56,9 @@ pub struct LibraryData {
     pub playlists: Vec<PlaylistDto>,
     pub recent: Vec<TrackDto>,
     pub liked: Option<PlaylistDto>,
+    /// Liked-track ids only; the full liked playlist is fetched on demand.
+    #[serde(default)]
+    pub liked_ids: Vec<String>,
     /// Section-level success flags. A failed section returns an empty list,
     /// and the caller keeps the previous snapshot instead of clearing the page.
     pub playlists_ok: bool,
@@ -1094,6 +1097,61 @@ async fn fetch_playlist_detail(state: &AppState, id: &str) -> Result<PlaylistDto
         .ok_or_else(|| "歌单不存在、已下架或不可访问".to_string())
 }
 
+/// Extract liked-track ids from a lightweight `playlist/detail?n=0` response.
+/// The endpoint returns `trackIds` (objects or numbers) instead of full tracks.
+pub fn parse_liked_ids(value: &Value) -> Vec<String> {
+    let playlist = value.get("playlist").unwrap_or(value);
+    let mut ids = Vec::new();
+    if let Some(items) = playlist.get("trackIds").and_then(Value::as_array) {
+        for item in items {
+            if let Some(id) = item
+                .get("id")
+                .and_then(value_string)
+                .or_else(|| value_string(item))
+            {
+                if !id.is_empty() {
+                    ids.push(id);
+                }
+            }
+        }
+    }
+    if ids.is_empty() {
+        if let Some(items) = playlist.get("tracks").and_then(Value::as_array) {
+            ids = items
+                .iter()
+                .filter_map(|item| item.get("id").and_then(value_string))
+                .collect();
+        }
+    }
+    ids
+}
+
+async fn fetch_liked_ids(state: &AppState, id: &str) -> Result<Vec<String>, String> {
+    let value = get_json(
+        state,
+        "/api/v6/playlist/detail",
+        &[
+            ("id", id.to_string()),
+            ("n", "0".to_string()),
+            ("s", "8".to_string()),
+        ],
+    )
+    .await?;
+    let ids = parse_liked_ids(&value);
+    if ids.is_empty() {
+        // An empty liked list is valid; only treat a malformed response as an
+        // error. A non-empty response with trackIds handled above.
+        if value
+            .get("playlist")
+            .and_then(|playlist| playlist.get("trackIds"))
+            .is_none()
+        {
+            return Err("我喜欢的音乐列表格式异常".to_string());
+        }
+    }
+    Ok(ids)
+}
+
 pub async fn playlist_detail(state: &AppState, id: String) -> Result<PlaylistDto, String> {
     fetch_playlist_detail(&state, &id).await
 }
@@ -1256,17 +1314,20 @@ pub async fn library_data(state: &AppState) -> Result<LibraryData, String> {
         .cloned();
 
     let mut liked_ok = false;
+    let mut liked_ids = Vec::new();
     let liked = match liked_summary {
-        Some(summary) => match fetch_playlist_detail(&state, &summary.id).await {
-            Ok(playlist) => {
-                liked_ok = true;
-                Some(playlist)
+        Some(summary) => {
+            let mut header = summary.clone();
+            header.tracks.clear();
+            match fetch_liked_ids(&state, &summary.id).await {
+                Ok(ids) => {
+                    liked_ids = ids;
+                    liked_ok = true;
+                }
+                Err(error) => errors.push(format!("我喜欢的音乐：{error}")),
             }
-            Err(error) => {
-                errors.push(format!("我喜欢的音乐：{error}"));
-                None
-            }
-        },
+            Some(header)
+        }
         None => None,
     };
 
@@ -1274,6 +1335,7 @@ pub async fn library_data(state: &AppState) -> Result<LibraryData, String> {
         playlists,
         recent,
         liked,
+        liked_ids,
         playlists_ok,
         recent_ok,
         liked_ok,
@@ -2019,7 +2081,8 @@ pub async fn resolve_song_url(
 
 #[cfg(test)]
 mod tests {
-    use super::{filter_info_lines, parse_lrc};
+    use super::{filter_info_lines, parse_liked_ids, parse_lrc};
+    use serde_json::json;
 
     fn mk_lines(items: &[(f64, &str)]) -> Vec<(f64, String)> {
         items
@@ -2149,5 +2212,24 @@ mod tests {
                 "雨渐渐大到我看你不见"
             ]
         );
+    }
+    #[test]
+    fn liked_ids_parses_track_ids_objects_and_numbers() {
+        let value = json!({
+            "playlist": {
+                "trackIds": [{"id": 123}, {"id": "456"}, 789]
+            }
+        });
+        assert_eq!(parse_liked_ids(&value), vec!["123", "456", "789"]);
+    }
+
+    #[test]
+    fn liked_ids_falls_back_to_tracks() {
+        let value = json!({
+            "playlist": {
+                "tracks": [{"id": 11}, {"id": 22}]
+            }
+        });
+        assert_eq!(parse_liked_ids(&value), vec!["11", "22"]);
     }
 }
