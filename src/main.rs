@@ -4523,6 +4523,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let search_generation = search_generation.clone();
         let detail_generation = detail_generation.clone();
         let detail_history = detail_history.clone();
+        let detail_back_target = detail_back_target.clone();
         let player_anim = player_anim.clone();
         ui.on_logout(move || {
             let runtime = runtime.clone();
@@ -5812,10 +5813,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     *target = Some(previous.clone());
                 }
                 ui.set_detail_load_failed(false);
-                match previous.kind.as_str() {
-                    "artist" => ui.invoke_open_artist(previous.id.into()),
-                    "album" => ui.invoke_open_album(previous.id.into()),
-                    "playlist" => ui.invoke_open_playlist(previous.id.into()),
+                let DetailEntry {
+                    kind: previous_kind,
+                    id: previous_id,
+                    ..
+                } = previous;
+                match previous_kind.as_str() {
+                    "artist" => ui.invoke_open_artist(previous_id.clone().into()),
+                    "album" => ui.invoke_open_album(previous_id.clone().into()),
+                    "playlist" => ui.invoke_open_playlist(previous_id.into()),
                     _ => {}
                 }
                 return;
@@ -5864,8 +5870,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             ui.set_detail_load_failed(false);
             match kind.as_str() {
-                "artist" => ui.invoke_open_artist(id.into()),
-                "album" => ui.invoke_open_album(id.into()),
+                "artist" => ui.invoke_open_artist(id.clone().into()),
+                "album" => ui.invoke_open_album(id.clone().into()),
                 "playlist" => ui.invoke_open_playlist(id.into()),
                 _ => {}
             }
