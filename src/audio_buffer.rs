@@ -43,7 +43,10 @@ pub enum EndReason {
 pub fn natural_end(position: f32, duration: Option<f32>) -> bool {
     match duration {
         Some(duration) if duration.is_finite() && duration > 0.5 => {
-            position.is_finite() && position + 2.0 >= duration
+            // 2s for long tracks, tighter for very short clips so a 1s
+            // truncated fragment of a 3s file is still detected.
+            let tolerance = (duration * 0.02).clamp(0.25, 2.0);
+            position.is_finite() && position + tolerance >= duration
         }
         _ => true,
     }
@@ -533,6 +536,7 @@ mod tests {
     fn natural_end_rejects_early_eof() {
         assert!(!natural_end(30.0, Some(240.0)));
         assert!(!natural_end(0.0, Some(3.0)));
+        assert!(!natural_end(1.0, Some(3.0)));
     }
 
     #[test]
