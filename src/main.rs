@@ -2804,7 +2804,7 @@ fn load_home(
                     render_home_models(&ui, &fallback);
                     update_ui(&ui, move |ui| ui.set_status_text(message.into()));
                 } else if let Some(previous) = &previous_home {
-                    let mut fallback = previous.clone();
+                    let mut fallback = netease::HomeFeed::clone(previous);
                     fallback.recent = merge_recent(&local, &fallback.recent);
                     fallback.error = Some(format!("刷新失败，保留上次内容：{error}"));
                     let message = fallback.error.clone().unwrap_or_default();
