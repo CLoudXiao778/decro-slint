@@ -6485,7 +6485,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         load_library(&task_runtime, state.clone(), weak.clone(), catalog);
                     }
                 }
-                auth::SessionStatus::LoggedOut | auth::SessionStatus::Unknown => {
+                auth::SessionStatus::LoggedOut => {
                     update_ui(&weak, move |ui| {
                         ui.set_login_open(true);
                         ui.set_status_text("请扫码登录，或导入网页版 Cookie".into());
@@ -6493,6 +6493,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     });
                     // Public recommendations are available without login.
                     load_home(&task_runtime, state.clone(), weak.clone(), catalog.clone());
+                }
+                auth::SessionStatus::Unknown => {
+                    update_ui(&weak, move |ui| {
+                        ui.set_login_open(false);
+                        ui.set_status_text("登录状态已变化，请稍后重试".into());
+                    });
                 }
             }
         });

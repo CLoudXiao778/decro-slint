@@ -1163,6 +1163,9 @@ pub async fn auth_status(state: &AppState) -> SessionStatus {
                                 "restore account check after refresh failed; keeping offline: {error}"
                             ),
                         );
+                        if state.session_epoch() != epoch {
+                            return SessionStatus::Unknown;
+                        }
                         return offline_status(state, refreshed);
                     }
                     // The token endpoint says the session is healthy but the
@@ -1186,6 +1189,9 @@ pub async fn auth_status(state: &AppState) -> SessionStatus {
                     // A transient network error or a rejected request shape is
                     // not proof that the credentials are dead. Keep them and
                     // show the offline state.
+                    if state.session_epoch() != epoch {
+                        return SessionStatus::Unknown;
+                    }
                     return offline_status(state, cookies);
                 }
             }
@@ -1195,6 +1201,9 @@ pub async fn auth_status(state: &AppState) -> SessionStatus {
     }
 
     let outcome = Err(last_error.unwrap_or_else(|| "读取账号信息失败".to_string()));
+    if state.session_epoch() != epoch {
+        return SessionStatus::Unknown;
+    }
     match classify_restore_outcome(true, &outcome) {
         SessionStatus::Offline(account) => {
             if let Some(account) = &account {
