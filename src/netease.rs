@@ -37,7 +37,7 @@ pub struct PlaylistDto {
     pub tracks: Vec<TrackDto>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HomeFeed {
     pub recommended: Vec<PlaylistDto>,
