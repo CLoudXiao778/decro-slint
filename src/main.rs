@@ -478,11 +478,10 @@ fn spawn_audio() -> AudioHandle {
         #[cfg(windows)]
         let mut next_output_check = Instant::now();
         loop {
-            let command: Result<AudioCmd, mpsc::RecvTimeoutError> =
-                match deferred.pop_front() {
-                    Some(command) => Ok(command),
-                    None => rx.recv_timeout(Duration::from_millis(120)),
-                };
+            let command: Result<AudioCmd, mpsc::RecvTimeoutError> = match deferred.pop_front() {
+                Some(command) => Ok(command),
+                None => rx.recv_timeout(Duration::from_millis(120)),
+            };
             match command {
                 Ok(AudioCmd::Load {
                     path,
@@ -1279,6 +1278,23 @@ fn cover_buffer(path: &std::path::Path) -> Option<SharedPixelBuffer<Rgba8Pixel>>
 static STATUS_GENERATION: AtomicU64 = AtomicU64::new(0);
 static HOME_GENERATION: AtomicU64 = AtomicU64::new(0);
 static LIBRARY_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Account that populated the in-memory catalog, so a section failure after an
+/// account switch never falls back to the previous user's rows.
+static HOME_ACCOUNT: OnceLock<Arc<Mutex<String>>> = OnceLock::new();
+static LIBRARY_ACCOUNT: OnceLock<Arc<Mutex<String>>> = OnceLock::new();
+
+fn catalog_owner(slot: &'static OnceLock<Arc<Mutex<String>>>) -> String {
+    slot.get()
+        .and_then(|owner| owner.lock().ok().map(|owner| owner.clone()))
+        .unwrap_or_default()
+}
+
+fn set_catalog_owner(slot: &'static OnceLock<Arc<Mutex<String>>>, account_id: &str) {
+    let owner = slot.get_or_init(|| Arc::new(Mutex::new(String::new())));
+    if let Ok(mut owner) = owner.lock() {
+        *owner = account_id.to_string();
+    }
+}
 static WINDOW_RESTORED: AtomicBool = AtomicBool::new(false);
 static WINDOW_MINIMIZED: AtomicBool = AtomicBool::new(false);
 static WINDOW_BACKGROUNDED: AtomicBool = AtomicBool::new(false);
@@ -2701,6 +2717,7 @@ fn load_home(
             .map(|account| account.user_id)
             .unwrap_or_default();
         let logged_in = !account_id.is_empty();
+        let same_account = catalog_owner(&HOME_ACCOUNT) == account_id;
         let cached = home_cache::load().filter(|cache| cache.matches(&account_id));
         if let Some(cache) = &cached {
             crate::logger::log(
@@ -2718,24 +2735,28 @@ fn load_home(
             .map(|list| list.clone())
             .unwrap_or_default();
         let in_memory_home = {
-            let catalog = catalog.lock().ok();
-            catalog.and_then(|catalog| {
-                if catalog.recommended.is_empty()
-                    && catalog.daily.is_empty()
-                    && catalog.new_songs.is_empty()
-                {
-                    None
-                } else {
-                    Some(netease::HomeFeed {
-                        recommended: catalog.playlists.clone(),
-                        feature: None,
-                        new_songs: catalog.new_songs.clone(),
-                        daily: catalog.daily.clone(),
-                        recent: catalog.recent.clone(),
-                        error: None,
-                    })
-                }
-            })
+            if !same_account {
+                None
+            } else {
+                let catalog = catalog.lock().ok();
+                catalog.and_then(|catalog| {
+                    if catalog.recommended.is_empty()
+                        && catalog.daily.is_empty()
+                        && catalog.new_songs.is_empty()
+                    {
+                        None
+                    } else {
+                        Some(netease::HomeFeed {
+                            recommended: catalog.playlists.clone(),
+                            feature: None,
+                            new_songs: catalog.new_songs.clone(),
+                            daily: catalog.daily.clone(),
+                            recent: catalog.recent.clone(),
+                            error: None,
+                        })
+                    }
+                })
+            }
         };
         let previous_home = cached
             .as_ref()
@@ -2745,6 +2766,7 @@ fn load_home(
             let mut snapshot = cache.to_home_feed();
             snapshot.recent = merge_recent(&local, &snapshot.recent);
             render_home_models(&ui, &snapshot);
+            set_catalog_owner(&HOME_ACCOUNT, &account_id);
         }
 
         let fresh = match netease::home_feed(&state).await {
@@ -2806,6 +2828,7 @@ fn load_home(
             catalog.playlists = home.recommended.clone();
         }
         render_home_models(&ui, &home);
+        set_catalog_owner(&HOME_ACCOUNT, &account_id);
         update_ui(&ui, move |ui| {
             if let Some(error) = home_error {
                 ui.set_status_text(error.into());
@@ -2929,8 +2952,10 @@ fn load_library(
             .lock()
             .map(|list| list.clone())
             .unwrap_or_default();
+        let same_account = catalog_owner(&LIBRARY_ACCOUNT) == account_id;
         let cached = library_cache::load().filter(|cache| cache.matches(&account_id));
         if let Some(cache) = &cached {
+            set_catalog_owner(&LIBRARY_ACCOUNT, &account_id);
             if let Ok(mut set) = liked_ids().lock() {
                 if set.is_empty() {
                     *set = cache.liked_ids.iter().cloned().collect();
@@ -2959,24 +2984,28 @@ fn load_library(
         // Keep the current model as the fallback for section failures even
         // when there is no disk snapshot yet.
         let in_memory = {
-            let catalog = catalog.lock().ok();
-            catalog.and_then(|catalog| {
-                if catalog.library_playlists.is_empty() && catalog.library_recent.is_empty() {
-                    None
-                } else {
-                    let ids = liked_ids()
-                        .lock()
-                        .map(|set| set.iter().cloned().collect())
-                        .unwrap_or_default();
-                    Some(library_cache::CachedLibrary::from_parts(
-                        account_id.clone(),
-                        catalog.library_playlists.clone(),
-                        catalog.library_recent.clone(),
-                        None,
-                        ids,
-                    ))
-                }
-            })
+            if !same_account {
+                None
+            } else {
+                let catalog = catalog.lock().ok();
+                catalog.and_then(|catalog| {
+                    if catalog.library_playlists.is_empty() && catalog.library_recent.is_empty() {
+                        None
+                    } else {
+                        let ids = liked_ids()
+                            .lock()
+                            .map(|set| set.iter().cloned().collect())
+                            .unwrap_or_default();
+                        Some(library_cache::CachedLibrary::from_parts(
+                            account_id.clone(),
+                            catalog.library_playlists.clone(),
+                            catalog.library_recent.clone(),
+                            None,
+                            ids,
+                        ))
+                    }
+                })
+            }
         };
         let previous = cached.clone().or(in_memory);
 
@@ -2992,6 +3021,7 @@ fn load_library(
                     return;
                 };
                 library_cache::save(&merged);
+                set_catalog_owner(&LIBRARY_ACCOUNT, &account_id);
                 let ordered_playlists = ordered_library_playlists(&merged.playlists);
                 let common_count = playlist_common_count(&ordered_playlists);
                 let recent_tracks = merge_recent(&local, &merged.recent);
