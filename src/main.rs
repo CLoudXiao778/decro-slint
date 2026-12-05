@@ -1349,7 +1349,7 @@ fn current_position(
         .unwrap_or(0.0)
 }
 
-type SeekPreviewSlot = Arc<Mutex<Option<(f32, Instant, u64)>>>;
+type SeekPreviewSlot = Arc<Mutex<Option<(f32, Instant, u64, Instant)>>>;
 
 fn preview_seek(slot: &SeekPreviewSlot, value: f32, token: u64) {
     if !value.is_finite() {
@@ -1362,6 +1362,7 @@ fn preview_seek(slot: &SeekPreviewSlot, value: f32, token: u64) {
             value.max(0.0),
             Instant::now() + Duration::from_millis(300),
             token,
+            Instant::now(),
         ));
     }
 }
@@ -1394,7 +1395,16 @@ fn commit_seek(
     if let Ok(mut preview) = slot.lock() {
         // Keep the preview target visible until the next snapshot confirms it
         // (or the timeout expires), so the progress bar does not jump back.
-        *preview = Some((value, Instant::now() + Duration::from_millis(900), token));
+        // The decoder seek itself can take up to the 3 s prefetch timeout; a
+        // short minimum hold also covers seeks shorter than the confirmation
+        // tolerance.
+        let now = Instant::now();
+        *preview = Some((
+            value,
+            now + Duration::from_millis(5000),
+            token,
+            now + Duration::from_millis(1200),
+        ));
     }
 }
 
@@ -6270,22 +6280,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let now = Instant::now();
             let mut active_preview: Option<f32> = None;
             if let Ok(mut slot) = seek_preview.lock() {
-                if let Some((target, deadline, preview_token)) = *slot {
+                if let Some((target, deadline, preview_token, confirm_after)) = *slot {
                     if preview_token != current_token {
                         *slot = None;
-                    } else if seeking || now < deadline {
+                    } else if seeking {
+                        active_preview = Some(target);
+                    } else if now >= confirm_after
+                        && snapshot.loaded
+                        && (snapshot.position - target).abs() <= 1.5
+                    {
+                        *slot = None;
+                    } else if now < deadline {
                         active_preview = Some(target);
                     } else {
                         *slot = None;
                     }
-                }
-            }
-            if let Some(target) = active_preview {
-                if !seeking && snapshot.loaded && (snapshot.position - target).abs() <= 1.5 {
-                    if let Ok(mut slot) = seek_preview.lock() {
-                        *slot = None;
-                    }
-                    active_preview = None;
                 }
             }
             let display_position = active_preview.unwrap_or(snapshot.position);
