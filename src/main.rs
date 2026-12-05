@@ -1349,16 +1349,20 @@ fn current_position(
         .unwrap_or(0.0)
 }
 
-type SeekPreviewSlot = Arc<Mutex<Option<(f32, Instant)>>>;
+type SeekPreviewSlot = Arc<Mutex<Option<(f32, Instant, u64)>>>;
 
-fn preview_seek(slot: &SeekPreviewSlot, value: f32) {
+fn preview_seek(slot: &SeekPreviewSlot, value: f32, token: u64) {
     if !value.is_finite() {
         return;
     }
     if let Ok(mut preview) = slot.lock() {
         // While the pointer is held down the poll timer also checks
         // `ui.seeking`; the short deadline handles a cancelled drag.
-        *preview = Some((value.max(0.0), Instant::now() + Duration::from_millis(300)));
+        *preview = Some((
+            value.max(0.0),
+            Instant::now() + Duration::from_millis(300),
+            token,
+        ));
     }
 }
 
@@ -1390,7 +1394,7 @@ fn commit_seek(
     if let Ok(mut preview) = slot.lock() {
         // Keep the preview target visible until the next snapshot confirms it
         // (or the timeout expires), so the progress bar does not jump back.
-        *preview = Some((value, Instant::now() + Duration::from_millis(900)));
+        *preview = Some((value, Instant::now() + Duration::from_millis(900), token));
     }
 }
 
@@ -5516,7 +5520,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if !value.is_finite() {
                 return;
             }
-            preview_seek(&seek_preview, value);
+            let token = generation.load(Ordering::Relaxed);
+            preview_seek(&seek_preview, value, token);
             if let Some(ui) = weak.upgrade() {
                 ui.set_progress(value.max(0.0));
                 ui.set_position_text(format_clock(value.max(0.0)).into());
@@ -6265,8 +6270,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let now = Instant::now();
             let mut active_preview: Option<f32> = None;
             if let Ok(mut slot) = seek_preview.lock() {
-                if let Some((target, deadline)) = *slot {
-                    if seeking || now < deadline {
+                if let Some((target, deadline, preview_token)) = *slot {
+                    if preview_token != current_token {
+                        *slot = None;
+                    } else if seeking || now < deadline {
                         active_preview = Some(target);
                     } else {
                         *slot = None;
