@@ -2299,6 +2299,7 @@ fn start_track(
         // SeekBar and the dock divide progress by duration, so progress is
         // in seconds, not a 0..1 ratio.
         ui.set_progress(resume_at);
+        ui.set_seeking(false);
         ui.set_playing(autoplay);
         ui.set_loading(true);
         ui.set_lyrics(ModelRc::from(Rc::new(VecModel::from(
@@ -6099,6 +6100,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let player_anim = player_anim.clone();
         ui.on_close_player(move || {
             if let Some(ui) = weak.upgrade() {
+                ui.set_seeking(false);
                 ui.set_queue_open(false);
                 ui.set_workspace_hidden(false);
                 let request = player_anim.fetch_add(1, Ordering::Relaxed) + 1;
