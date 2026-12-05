@@ -2,6 +2,7 @@
 
 mod audio_buffer;
 mod auth;
+mod cover_cache;
 mod home_cache;
 mod libnetease;
 mod library_cache;
@@ -14,7 +15,7 @@ mod secure_store;
 mod state;
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
@@ -36,6 +37,9 @@ use tokio::task::JoinSet;
 use rand::seq::SliceRandom;
 
 slint::include_modules!();
+
+/// Cover pixels preloaded from the disk cache for the rows of one page.
+type CoverImages = HashMap<String, SharedPixelBuffer<Rgba8Pixel>>;
 
 /// Shown in the settings footer, e.g. `0.4.2+18df9b6`. The base version only
 /// changes when a release is actually prepared; iteration builds stay
@@ -1039,6 +1043,31 @@ fn playlist_items_for_ui(items: &[netease::PlaylistDto]) -> Vec<PlaylistItem> {
         .collect()
 }
 
+fn playlist_items_with_covers(
+    items: &[netease::PlaylistDto],
+    target: PlaylistTarget,
+    covers: &CoverImages,
+) -> Vec<PlaylistItem> {
+    let size = playlist_cover_size(target);
+    items
+        .iter()
+        .map(|playlist| {
+            let endpoint = cover_url(&playlist.cover_url, size);
+            PlaylistItem {
+                id: playlist.id.clone().into(),
+                title: playlist.name.clone().into(),
+                meta: format!("{} · {} 首", playlist.creator, playlist.track_count).into(),
+                cover: covers
+                    .get(&endpoint)
+                    .map(|buffer| Image::from_rgba8(buffer.clone()))
+                    .unwrap_or_default(),
+                tint: color_for(&playlist.id),
+                pinned: false,
+            }
+        })
+        .collect()
+}
+
 fn artist_items_for_ui(items: &[netease::ArtistInfo]) -> Vec<PlaylistItem> {
     items
         .iter()
@@ -1090,6 +1119,16 @@ enum PlaylistTarget {
     DetailAlbums,
 }
 
+fn playlist_cover_size(target: PlaylistTarget) -> u32 {
+    match target {
+        PlaylistTarget::Home | PlaylistTarget::RecommendAll | PlaylistTarget::Search => 256,
+        PlaylistTarget::Library
+        | PlaylistTarget::SearchArtists
+        | PlaylistTarget::SearchAlbums
+        | PlaylistTarget::DetailAlbums => 120,
+    }
+}
+
 fn playlist_model_for(ui: &AppWindow, target: PlaylistTarget) -> ModelRc<PlaylistItem> {
     match target {
         PlaylistTarget::Home => ui.get_playlists(),
@@ -1111,14 +1150,8 @@ async fn load_playlist_covers(
 ) {
     let semaphore = Arc::new(Semaphore::new(8));
     let mut tasks = JoinSet::new();
+    let size = playlist_cover_size(target);
     for (index, playlist) in playlists.into_iter().take(limit).enumerate() {
-        let size = match target {
-            PlaylistTarget::Home | PlaylistTarget::RecommendAll | PlaylistTarget::Search => 256,
-            PlaylistTarget::Library
-            | PlaylistTarget::SearchArtists
-            | PlaylistTarget::SearchAlbums
-            | PlaylistTarget::DetailAlbums => 120,
-        };
         let endpoint = cover_url(&playlist.cover_url, size);
         if endpoint.is_empty() {
             continue;
@@ -1141,11 +1174,13 @@ async fn load_playlist_covers(
         let Ok(Some((index, playlist_id, path))) = joined else {
             continue;
         };
-        let image = tokio::task::spawn_blocking(move || cover_buffer(&path))
+        let decode_path = path.clone();
+        let image = tokio::task::spawn_blocking(move || cover_buffer(&decode_path))
             .await
             .ok()
             .flatten();
         let Some(image) = image else {
+            cover_cache::forget_path(&path);
             continue;
         };
         update_ui(&ui, move |ui| {
@@ -1194,11 +1229,13 @@ async fn load_cover_refs(
         let Ok(Some((index, id, path))) = joined else {
             continue;
         };
-        let image = tokio::task::spawn_blocking(move || cover_buffer(&path))
+        let decode_path = path.clone();
+        let image = tokio::task::spawn_blocking(move || cover_buffer(&decode_path))
             .await
             .ok()
             .flatten();
         let Some(image) = image else {
+            cover_cache::forget_path(&path);
             continue;
         };
         update_ui(&ui, move |ui| {
@@ -1241,6 +1278,40 @@ enum TrackTarget {
     Queue,
 }
 
+fn track_cover_size(target: TrackTarget, index: usize) -> u32 {
+    match target {
+        TrackTarget::Recent | TrackTarget::Daily | TrackTarget::New => {
+            if index < 40 {
+                256
+            } else {
+                120
+            }
+        }
+        TrackTarget::LibraryRecent | TrackTarget::Search | TrackTarget::Queue => 120,
+        TrackTarget::Detail => 80,
+    }
+}
+
+fn track_items_with_covers(
+    items: &[netease::TrackDto],
+    target: TrackTarget,
+    covers: &CoverImages,
+) -> Vec<TrackItem> {
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, track)| {
+            let endpoint = cover_url(&track.cover_url, track_cover_size(target, index));
+            track_item(
+                track,
+                covers
+                    .get(&endpoint)
+                    .map(|buffer| Image::from_rgba8(buffer.clone())),
+            )
+        })
+        .collect()
+}
+
 fn track_model_for(ui: &AppWindow, target: TrackTarget) -> ModelRc<TrackItem> {
     match target {
         TrackTarget::Recent => ui.get_recent_tracks(),
@@ -1263,17 +1334,7 @@ async fn load_track_covers(
     let semaphore = Arc::new(Semaphore::new(8));
     let mut tasks = JoinSet::new();
     for (index, track) in tracks.into_iter().take(limit).enumerate() {
-        let size = match target {
-            TrackTarget::Recent | TrackTarget::Daily | TrackTarget::New => {
-                if index < 40 {
-                    256
-                } else {
-                    120
-                }
-            }
-            TrackTarget::LibraryRecent | TrackTarget::Search | TrackTarget::Queue => 120,
-            TrackTarget::Detail => 80,
-        };
+        let size = track_cover_size(target, index);
         let endpoint = cover_url(&track.cover_url, size);
         if endpoint.is_empty() {
             continue;
@@ -1296,11 +1357,13 @@ async fn load_track_covers(
         let Ok(Some((index, track_id, path))) = joined else {
             continue;
         };
-        let image = tokio::task::spawn_blocking(move || cover_buffer(&path))
+        let decode_path = path.clone();
+        let image = tokio::task::spawn_blocking(move || cover_buffer(&decode_path))
             .await
             .ok()
             .flatten();
         let Some(image) = image else {
+            cover_cache::forget_path(&path);
             continue;
         };
         update_ui(&ui, move |ui| {
@@ -1662,6 +1725,7 @@ fn commit_seek(
 fn save_before_exit(player: &Arc<Mutex<Player>>, audio: &AudioHandle, generation: &Arc<AtomicU64>) {
     let position = current_position(audio, player, generation);
     save_player(player, position);
+    cover_cache::save_index();
 }
 
 #[cfg(windows)]
@@ -1840,6 +1904,7 @@ struct Prefs {
     low_power: bool,
     show_translation: bool,
     cover_accent: bool,
+    cover_cache_limit_mb: u32,
     theme: String,
 }
 
@@ -1851,6 +1916,7 @@ impl Default for Prefs {
             low_power: false,
             show_translation: true,
             cover_accent: true,
+            cover_cache_limit_mb: cover_cache::DEFAULT_LIMIT_MB as u32,
             theme: "dark".to_string(),
         }
     }
@@ -1927,6 +1993,9 @@ fn load_prefs() -> Prefs {
             .get("coverAccent")
             .and_then(|v| v.as_bool())
             .unwrap_or(true),
+        cover_cache_limit_mb: cover_cache::limit_from_setting(
+            value.get("coverCacheLimitMb").and_then(|v| v.as_u64()),
+        ) as u32,
         theme: match value.get("theme").and_then(|v| v.as_str()) {
             Some("light") => "light".to_string(),
             _ => "dark".to_string(),
@@ -2014,12 +2083,19 @@ fn ordered_library_playlists(items: &[netease::PlaylistDto]) -> Vec<netease::Pla
     list
 }
 
-fn library_liked_item(header: &netease::PlaylistDto) -> PlaylistItem {
+fn library_liked_item_with_covers(
+    header: &netease::PlaylistDto,
+    covers: &CoverImages,
+) -> PlaylistItem {
+    let endpoint = cover_url(&header.cover_url, 500);
     PlaylistItem {
         id: header.id.clone().into(),
         title: "我喜欢的音乐".into(),
         meta: format!("{} 首 · {}", header.track_count, header.creator).into(),
-        cover: Image::default(),
+        cover: covers
+            .get(&endpoint)
+            .map(|buffer| Image::from_rgba8(buffer.clone()))
+            .unwrap_or_default(),
         tint: color_for(&header.id),
         pinned: false,
     }
@@ -2068,6 +2144,162 @@ fn library_playlist_items(items: &[netease::PlaylistDto]) -> Vec<PlaylistItem> {
         .collect()
 }
 
+fn library_playlist_items_with_covers(
+    items: &[netease::PlaylistDto],
+    covers: &CoverImages,
+) -> Vec<PlaylistItem> {
+    let state = playlist_state()
+        .lock()
+        .map(|state| state.clone())
+        .unwrap_or_default();
+    let size = playlist_cover_size(PlaylistTarget::Library);
+    items
+        .iter()
+        .map(|playlist| {
+            let endpoint = cover_url(&playlist.cover_url, size);
+            PlaylistItem {
+                id: playlist.id.clone().into(),
+                title: playlist.name.clone().into(),
+                meta: format!("{} · {} 首", playlist.creator, playlist.track_count).into(),
+                cover: covers
+                    .get(&endpoint)
+                    .map(|buffer| Image::from_rgba8(buffer.clone()))
+                    .unwrap_or_default(),
+                tint: color_for(&playlist.id),
+                pinned: playlist_is_pinned(&state, &playlist.id),
+            }
+        })
+        .collect()
+}
+
+fn library_visible_playlists_with_covers(
+    ordered: &[netease::PlaylistDto],
+    expanded: bool,
+    covers: &CoverImages,
+) -> Vec<PlaylistItem> {
+    let visible = if expanded {
+        ordered.len()
+    } else {
+        ordered
+            .len()
+            .min(playlist_common_count(ordered).max(0) as usize)
+    };
+    library_playlist_items_with_covers(&ordered[..visible], covers)
+}
+
+fn library_cover_endpoints(
+    playlists: &[netease::PlaylistDto],
+    recent: &[netease::TrackDto],
+    liked: Option<&netease::PlaylistDto>,
+) -> Vec<String> {
+    let mut endpoints = Vec::new();
+    for playlist in playlists.iter().take(200) {
+        endpoints.push(cover_url(
+            &playlist.cover_url,
+            playlist_cover_size(PlaylistTarget::Library),
+        ));
+    }
+    for (index, track) in recent.iter().take(80).enumerate() {
+        endpoints.push(cover_url(
+            &track.cover_url,
+            track_cover_size(TrackTarget::LibraryRecent, index),
+        ));
+    }
+    if let Some(liked) = liked {
+        endpoints.push(cover_url(&liked.cover_url, 500));
+    }
+    endpoints
+}
+
+async fn preload_library_covers(
+    playlists: &[netease::PlaylistDto],
+    recent: &[netease::TrackDto],
+    liked: Option<&netease::PlaylistDto>,
+) -> CoverImages {
+    let protected = library_cover_endpoints(playlists, recent, liked);
+    cover_cache::protect_page(protected.into_iter().filter(|url| !url.is_empty()));
+    let mut endpoints = Vec::new();
+    for playlist in playlists.iter().take(12) {
+        endpoints.push(cover_url(
+            &playlist.cover_url,
+            playlist_cover_size(PlaylistTarget::Library),
+        ));
+    }
+    for (index, track) in recent.iter().take(12).enumerate() {
+        endpoints.push(cover_url(
+            &track.cover_url,
+            track_cover_size(TrackTarget::LibraryRecent, index),
+        ));
+    }
+    if let Some(liked) = liked {
+        endpoints.push(cover_url(&liked.cover_url, 500));
+    }
+    preload_covers(endpoints).await
+}
+
+fn spawn_liked_cover(state: Arc<AppState>, ui: Weak<AppWindow>, header: netease::PlaylistDto) {
+    let endpoint = cover_url(&header.cover_url, 500);
+    if endpoint.is_empty() {
+        return;
+    }
+    let id = header.id.clone();
+    tokio::spawn(async move {
+        let Some(path) =
+            tokio::time::timeout(Duration::from_secs(8), fetch_cover(&state, endpoint))
+                .await
+                .ok()
+                .flatten()
+        else {
+            return;
+        };
+        let decode_path = path.clone();
+        let image = tokio::task::spawn_blocking(move || cover_buffer(&decode_path))
+            .await
+            .ok()
+            .flatten();
+        let Some(image) = image else {
+            cover_cache::forget_path(&path);
+            return;
+        };
+        update_ui(&ui, move |ui| {
+            let mut item = ui.get_library_liked();
+            if item.id.as_str() != id.as_str() {
+                return;
+            }
+            item.cover = Image::from_rgba8(image);
+            ui.set_library_liked(item);
+        });
+    });
+}
+
+fn spawn_library_covers(
+    state: Arc<AppState>,
+    ui: Weak<AppWindow>,
+    playlists: Vec<netease::PlaylistDto>,
+    recent: Vec<netease::TrackDto>,
+    liked: Option<netease::PlaylistDto>,
+) {
+    let endpoints = library_cover_endpoints(&playlists, &recent, liked.as_ref());
+    cover_cache::protect_page(endpoints.into_iter().filter(|url| !url.is_empty()));
+    tokio::spawn(load_track_covers(
+        state.clone(),
+        ui.clone(),
+        TrackTarget::LibraryRecent,
+        recent,
+        80,
+    ));
+    tokio::spawn(load_playlist_covers(
+        state.clone(),
+        ui.clone(),
+        PlaylistTarget::Library,
+        playlists,
+        200,
+    ));
+    if let Some(header) = liked {
+        spawn_liked_cover(state, ui, header);
+    }
+}
+
 fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> bool {
     let Some(parent) = path.parent() else {
         return false;
@@ -2103,6 +2335,7 @@ fn save_prefs(prefs: &Prefs) {
         "lowPower": prefs.low_power,
         "showTranslation": prefs.show_translation,
         "coverAccent": prefs.cover_accent,
+        "coverCacheLimitMb": prefs.cover_cache_limit_mb,
         "theme": prefs.theme,
     });
     let _ = write_atomic(&path, payload.to_string().as_bytes());
@@ -2116,22 +2349,12 @@ fn cover_url(url: &str, size: u32) -> String {
     format!("{base}?param={size}y{size}")
 }
 
-fn cover_cache_base(url: &str) -> PathBuf {
-    let mut hasher = DefaultHasher::new();
-    url.hash(&mut hasher);
-    paths::cover_dir().join(format!("{:016x}", hasher.finish()))
-}
-
 async fn fetch_cover(state: &AppState, url: String) -> Option<PathBuf> {
     if url.is_empty() {
         return None;
     }
-    let base = cover_cache_base(&url);
-    for extension in ["jpg", "png"] {
-        let path = base.with_extension(extension);
-        if path.metadata().map(|meta| meta.len() > 0).unwrap_or(false) {
-            return Some(path);
-        }
+    if let Some(path) = cover_cache::cached_path(&url) {
+        return Some(path);
     }
     // Validate before the request goes out; the post-redirect check below
     // alone would still let a server-chosen URL probe localhost/intranet.
@@ -2161,17 +2384,29 @@ async fn fetch_cover(state: &AppState, url: String) -> Option<PathBuf> {
     } else {
         return None;
     };
-    let path = base.with_extension(extension);
+    let file = cover_cache::file_name(&url, extension);
+    let path = paths::cover_dir().join(&file);
+    if cover_cache::file_is_valid(&path) {
+        // Another list downloaded the same URL while this request was in
+        // flight. Reuse that file instead of failing the row.
+        cover_cache::remember(&url, &file, bytes.len() as u64);
+        return Some(path);
+    }
     // Multiple lists can request the same cover at once. Write atomically so a
     // reader never sees a partially written cache file.
-    let temporary = base.with_extension(format!("{extension}.{}.tmp", rand::random::<u64>()));
+    let temporary = paths::cover_dir().join(format!("{file}.{}.tmp", rand::random::<u64>()));
     if fs::write(&temporary, &bytes).is_err() {
         return None;
     }
     if fs::rename(&temporary, &path).is_err() {
         let _ = fs::remove_file(&temporary);
+        if cover_cache::file_is_valid(&path) {
+            cover_cache::remember(&url, &file, bytes.len() as u64);
+            return Some(path);
+        }
         return None;
     }
+    cover_cache::remember(&url, &file, bytes.len() as u64);
     Some(path)
 }
 
@@ -2712,6 +2947,11 @@ fn start_track(
     let album_id = track.album_id.clone();
     let quality_override_text = quality_override.unwrap_or_default();
     let cover_endpoint = cover_url(&track.cover_url, 500);
+    cover_cache::protect_current(if cover_endpoint.is_empty() {
+        None
+    } else {
+        Some(cover_endpoint.clone())
+    });
     let liked = liked_ids()
         .lock()
         .map(|set| set.contains(&track.id))
@@ -3296,38 +3536,159 @@ fn home_parts(home: &netease::HomeFeed) -> HomeParts {
     }
 }
 
+fn home_cover_endpoints(home: &netease::HomeFeed) -> Vec<String> {
+    let parts = home_parts(home);
+    let mut endpoints = Vec::new();
+    if let Some(track) = home.daily.first() {
+        endpoints.push(cover_url(&track.cover_url, 500));
+    }
+    if let Some(playlist) = &parts.feature {
+        endpoints.push(cover_url(&playlist.cover_url, 500));
+    }
+    for playlist in parts.shelf.iter().take(10) {
+        endpoints.push(cover_url(
+            &playlist.cover_url,
+            playlist_cover_size(PlaylistTarget::Home),
+        ));
+    }
+    for playlist in parts.recommend_all.iter().take(30) {
+        endpoints.push(cover_url(
+            &playlist.cover_url,
+            playlist_cover_size(PlaylistTarget::RecommendAll),
+        ));
+    }
+    for (index, track) in home.recent.iter().take(80).enumerate() {
+        endpoints.push(cover_url(
+            &track.cover_url,
+            track_cover_size(TrackTarget::Recent, index),
+        ));
+    }
+    for (index, track) in home.daily.iter().take(80).enumerate() {
+        endpoints.push(cover_url(
+            &track.cover_url,
+            track_cover_size(TrackTarget::Daily, index),
+        ));
+    }
+    for (index, track) in home.new_songs.iter().take(40).enumerate() {
+        endpoints.push(cover_url(
+            &track.cover_url,
+            track_cover_size(TrackTarget::New, index),
+        ));
+    }
+    endpoints
+}
+
+/// Keep the synchronous preload to the first screenful. The rest of the rows
+/// are filled by the background cover loaders as they scroll into use.
+fn home_preload_endpoints(home: &netease::HomeFeed) -> Vec<String> {
+    let parts = home_parts(home);
+    let mut endpoints = Vec::new();
+    if let Some(track) = home.daily.first() {
+        endpoints.push(cover_url(&track.cover_url, 500));
+    }
+    if let Some(playlist) = &parts.feature {
+        endpoints.push(cover_url(&playlist.cover_url, 500));
+    }
+    for playlist in parts.shelf.iter().take(10) {
+        endpoints.push(cover_url(
+            &playlist.cover_url,
+            playlist_cover_size(PlaylistTarget::Home),
+        ));
+    }
+    for playlist in parts.recommend_all.iter().take(10) {
+        endpoints.push(cover_url(
+            &playlist.cover_url,
+            playlist_cover_size(PlaylistTarget::RecommendAll),
+        ));
+    }
+    for (index, track) in home.recent.iter().take(12).enumerate() {
+        endpoints.push(cover_url(
+            &track.cover_url,
+            track_cover_size(TrackTarget::Recent, index),
+        ));
+    }
+    for (index, track) in home.daily.iter().take(12).enumerate() {
+        endpoints.push(cover_url(
+            &track.cover_url,
+            track_cover_size(TrackTarget::Daily, index),
+        ));
+    }
+    for (index, track) in home.new_songs.iter().take(12).enumerate() {
+        endpoints.push(cover_url(
+            &track.cover_url,
+            track_cover_size(TrackTarget::New, index),
+        ));
+    }
+    endpoints
+}
+
+/// Decode covers that already exist on disk before the models are built. This
+/// is what makes the cached first frame show artwork without waiting for the
+/// network refresh.
+async fn preload_covers(endpoints: Vec<String>) -> CoverImages {
+    tokio::task::spawn_blocking(move || {
+        let mut covers = CoverImages::new();
+        let mut seen = std::collections::HashSet::new();
+        for endpoint in endpoints {
+            if endpoint.is_empty() || !seen.insert(endpoint.clone()) {
+                continue;
+            }
+            if let Some(path) = cover_cache::cached_path(&endpoint) {
+                if let Some(buffer) = cover_buffer(&path) {
+                    covers.insert(endpoint, buffer);
+                } else {
+                    cover_cache::forget_path(&path);
+                }
+            }
+        }
+        covers
+    })
+    .await
+    .unwrap_or_default()
+}
+
 /// Render the home feed models. Shared by the first-frame cache snapshot and
-/// the refreshed result; status text/cover requests are handled by callers.
-fn render_home_models(ui: &Weak<AppWindow>, home: &netease::HomeFeed) {
+/// the refreshed result. Cached artwork is decoded from disk first; misses are
+/// left as gradients for the caller's background cover requests.
+async fn render_home_models(ui: &Weak<AppWindow>, home: &netease::HomeFeed) {
     // Slint's TrackItem/PlaylistItem contain non-Send image handles, so the
     // conversion must happen inside the event-loop closure. HomeFeed itself
     // is plain data and can cross threads.
     let home = netease::HomeFeed::clone(home);
+    let protected = home_cover_endpoints(&home);
+    cover_cache::protect_page(protected.into_iter().filter(|url| !url.is_empty()));
+    let covers = preload_covers(home_preload_endpoints(&home)).await;
     update_ui(ui, move |ui| {
         let parts = home_parts(&home);
         let daily_first = home.daily.first().cloned();
         let daily_count = home.daily.len();
         let feature = parts.feature;
-        ui.set_recent_tracks(ModelRc::from(Rc::new(VecModel::from(track_items_for_ui(
-            &home.recent,
-        )))));
-        ui.set_daily_tracks(ModelRc::from(Rc::new(VecModel::from(track_items_for_ui(
-            &home.daily,
-        )))));
-        ui.set_new_tracks(ModelRc::from(Rc::new(VecModel::from(track_items_for_ui(
-            &home.new_songs,
-        )))));
+        ui.set_recent_tracks(ModelRc::from(Rc::new(VecModel::from(
+            track_items_with_covers(&home.recent, TrackTarget::Recent, &covers),
+        ))));
+        ui.set_daily_tracks(ModelRc::from(Rc::new(VecModel::from(
+            track_items_with_covers(&home.daily, TrackTarget::Daily, &covers),
+        ))));
+        ui.set_new_tracks(ModelRc::from(Rc::new(VecModel::from(
+            track_items_with_covers(&home.new_songs, TrackTarget::New, &covers),
+        ))));
         ui.set_playlists(ModelRc::from(Rc::new(VecModel::from(
-            playlist_items_for_ui(&parts.shelf),
+            playlist_items_with_covers(&parts.shelf, PlaylistTarget::Home, &covers),
         ))));
         ui.set_recommend_all(ModelRc::from(Rc::new(VecModel::from(
-            playlist_items_for_ui(&parts.recommend_all),
+            playlist_items_with_covers(&parts.recommend_all, PlaylistTarget::RecommendAll, &covers),
         ))));
 
         let daily_tint = daily_first
             .as_ref()
             .map(|track| color_for(&track.id))
             .unwrap_or_else(|| Color::from_rgb_u8(201, 32, 39));
+        let daily_cover = daily_first
+            .as_ref()
+            .map(|track| cover_url(&track.cover_url, 500))
+            .and_then(|endpoint| covers.get(&endpoint))
+            .map(|buffer| Image::from_rgba8(buffer.clone()))
+            .unwrap_or_default();
         ui.set_daily_feature(PlaylistItem {
             id: "daily".into(),
             title: "每日推荐".into(),
@@ -3336,16 +3697,20 @@ fn render_home_models(ui: &Weak<AppWindow>, home: &netease::HomeFeed) {
             } else {
                 "登录后同步每日推荐".into()
             },
-            cover: Image::default(),
+            cover: daily_cover,
             tint: daily_tint,
             pinned: false,
         });
         if let Some(playlist) = &feature {
+            let endpoint = cover_url(&playlist.cover_url, 500);
             ui.set_feature_playlist(PlaylistItem {
                 id: playlist.id.clone().into(),
                 title: playlist.name.clone().into(),
                 meta: format!("{} · {} 首", playlist.creator, playlist.track_count).into(),
-                cover: Image::default(),
+                cover: covers
+                    .get(&endpoint)
+                    .map(|buffer| Image::from_rgba8(buffer.clone()))
+                    .unwrap_or_default(),
                 tint: color_for(&playlist.id),
                 pinned: false,
             });
@@ -3360,6 +3725,122 @@ fn render_home_models(ui: &Weak<AppWindow>, home: &netease::HomeFeed) {
             });
         }
     });
+}
+
+/// Start background cover requests for a rendered home page. This runs for the
+/// cached snapshot as well as the refreshed feed, so an offline first frame
+/// still fills in whatever the disk cache has and retries the rest.
+fn spawn_home_covers(
+    state: Arc<AppState>,
+    ui: Weak<AppWindow>,
+    home: &netease::HomeFeed,
+    epoch: u64,
+) {
+    let parts = home_parts(home);
+    let endpoints = home_cover_endpoints(home);
+    cover_cache::protect_page(endpoints.into_iter().filter(|url| !url.is_empty()));
+    let recent_covers = home.recent.clone();
+    let daily_covers = home.daily.clone();
+    let new_covers = home.new_songs.clone();
+    let daily_first_cover = home.daily.first().cloned();
+    let feature_cover = parts.feature.clone();
+    if let Some(track) = daily_first_cover {
+        let endpoint = cover_url(&track.cover_url, 500);
+        if !endpoint.is_empty() {
+            let cover_state = state.clone();
+            let cover_ui = ui.clone();
+            tokio::spawn(async move {
+                if let Some(path) = tokio::time::timeout(
+                    Duration::from_secs(8),
+                    fetch_cover(&cover_state, endpoint),
+                )
+                .await
+                .ok()
+                .flatten()
+                {
+                    if cover_state.session_epoch() != epoch {
+                        return;
+                    }
+                    let decode_path = path.clone();
+                    let image = tokio::task::spawn_blocking(move || cover_buffer(&decode_path))
+                        .await
+                        .ok()
+                        .flatten();
+                    let Some(image) = image else {
+                        cover_cache::forget_path(&path);
+                        return;
+                    };
+                    update_ui(&cover_ui, move |ui| {
+                        let mut item = ui.get_daily_feature();
+                        item.cover = Image::from_rgba8(image);
+                        ui.set_daily_feature(item);
+                    });
+                }
+            });
+        }
+    }
+    if let Some(playlist) = feature_cover {
+        let endpoint = cover_url(&playlist.cover_url, 500);
+        if !endpoint.is_empty() {
+            let cover_state = state.clone();
+            let cover_ui = ui.clone();
+            tokio::spawn(async move {
+                if let Some(path) = tokio::time::timeout(
+                    Duration::from_secs(8),
+                    fetch_cover(&cover_state, endpoint),
+                )
+                .await
+                .ok()
+                .flatten()
+                {
+                    if cover_state.session_epoch() != epoch {
+                        return;
+                    }
+                    let decode_path = path.clone();
+                    let image = tokio::task::spawn_blocking(move || cover_buffer(&decode_path))
+                        .await
+                        .ok()
+                        .flatten();
+                    let Some(image) = image else {
+                        cover_cache::forget_path(&path);
+                        return;
+                    };
+                    update_ui(&cover_ui, move |ui| {
+                        let mut item = ui.get_feature_playlist();
+                        item.cover = Image::from_rgba8(image);
+                        ui.set_feature_playlist(item);
+                    });
+                }
+            });
+        }
+    }
+    for (target, tracks, limit) in [
+        (TrackTarget::Recent, recent_covers, 80usize),
+        (TrackTarget::Daily, daily_covers, 80),
+        (TrackTarget::New, new_covers, 40),
+    ] {
+        tokio::spawn(load_track_covers(
+            state.clone(),
+            ui.clone(),
+            target,
+            tracks,
+            limit,
+        ));
+    }
+    tokio::spawn(load_playlist_covers(
+        state.clone(),
+        ui.clone(),
+        PlaylistTarget::Home,
+        parts.shelf,
+        10,
+    ));
+    tokio::spawn(load_playlist_covers(
+        state.clone(),
+        ui.clone(),
+        PlaylistTarget::RecommendAll,
+        parts.recommend_all,
+        30,
+    ));
 }
 
 fn load_home(
@@ -3424,7 +3905,8 @@ fn load_home(
         if let Some(cache) = &cached {
             let mut snapshot = cache.to_home_feed();
             snapshot.recent = merge_recent(&local, &snapshot.recent);
-            render_home_models(&ui, &snapshot);
+            render_home_models(&ui, &snapshot).await;
+            spawn_home_covers(state.clone(), ui.clone(), &snapshot, epoch);
             set_catalog_owner(&HOME_ACCOUNT, &account_id);
         }
 
@@ -3446,14 +3928,16 @@ fn load_home(
                     fallback.recent = merge_recent(&local, &fallback.recent);
                     fallback.error = Some(format!("使用缓存：{error}"));
                     let message = fallback.error.clone().unwrap_or_default();
-                    render_home_models(&ui, &fallback);
+                    render_home_models(&ui, &fallback).await;
+                    spawn_home_covers(state.clone(), ui.clone(), &fallback, epoch);
                     update_ui(&ui, move |ui| ui.set_status_text(message.into()));
                 } else if let Some(previous) = &previous_home {
                     let mut fallback = netease::HomeFeed::clone(previous);
                     fallback.recent = merge_recent(&local, &fallback.recent);
                     fallback.error = Some(format!("刷新失败，保留上次内容：{error}"));
                     let message = fallback.error.clone().unwrap_or_default();
-                    render_home_models(&ui, &fallback);
+                    render_home_models(&ui, &fallback).await;
+                    spawn_home_covers(state.clone(), ui.clone(), &fallback, epoch);
                     update_ui(&ui, move |ui| ui.set_status_text(message.into()));
                 } else {
                     update_ui(&ui, move |ui| ui.set_status_text(error.into()));
@@ -3486,7 +3970,7 @@ fn load_home(
             catalog.new_songs = home.new_songs.clone();
             catalog.playlists = home.recommended.clone();
         }
-        render_home_models(&ui, &home);
+        render_home_models(&ui, &home).await;
         set_catalog_owner(&HOME_ACCOUNT, &account_id);
         update_ui(&ui, move |ui| {
             if let Some(error) = home_error {
@@ -3496,101 +3980,7 @@ fn load_home(
             }
         });
 
-        let parts = home_parts(&home);
-        let recent_covers = home.recent.clone();
-        let daily_covers = home.daily.clone();
-        let new_covers = home.new_songs.clone();
-        let daily_first_cover = home.daily.first().cloned();
-        let feature_cover = parts.feature.clone();
-        if let Some(track) = daily_first_cover {
-            let endpoint = cover_url(&track.cover_url, 500);
-            if !endpoint.is_empty() {
-                let cover_state = state.clone();
-                let cover_ui = ui.clone();
-                tokio::spawn(async move {
-                    if let Some(path) = tokio::time::timeout(
-                        Duration::from_secs(8),
-                        fetch_cover(&cover_state, endpoint),
-                    )
-                    .await
-                    .ok()
-                    .flatten()
-                    {
-                        if cover_state.session_epoch() != epoch {
-                            return;
-                        }
-                        let image = tokio::task::spawn_blocking(move || cover_buffer(&path))
-                            .await
-                            .ok()
-                            .flatten();
-                        let Some(image) = image else { return };
-                        update_ui(&cover_ui, move |ui| {
-                            let mut item = ui.get_daily_feature();
-                            item.cover = Image::from_rgba8(image);
-                            ui.set_daily_feature(item);
-                        });
-                    }
-                });
-            }
-        }
-        if let Some(playlist) = feature_cover {
-            let endpoint = cover_url(&playlist.cover_url, 500);
-            if !endpoint.is_empty() {
-                let cover_state = state.clone();
-                let cover_ui = ui.clone();
-                tokio::spawn(async move {
-                    if let Some(path) = tokio::time::timeout(
-                        Duration::from_secs(8),
-                        fetch_cover(&cover_state, endpoint),
-                    )
-                    .await
-                    .ok()
-                    .flatten()
-                    {
-                        if cover_state.session_epoch() != epoch {
-                            return;
-                        }
-                        let image = tokio::task::spawn_blocking(move || cover_buffer(&path))
-                            .await
-                            .ok()
-                            .flatten();
-                        let Some(image) = image else { return };
-                        update_ui(&cover_ui, move |ui| {
-                            let mut item = ui.get_feature_playlist();
-                            item.cover = Image::from_rgba8(image);
-                            ui.set_feature_playlist(item);
-                        });
-                    }
-                });
-            }
-        }
-        for (target, tracks, limit) in [
-            (TrackTarget::Recent, recent_covers, 80usize),
-            (TrackTarget::Daily, daily_covers, 80),
-            (TrackTarget::New, new_covers, 40),
-        ] {
-            tokio::spawn(load_track_covers(
-                state.clone(),
-                ui.clone(),
-                target,
-                tracks,
-                limit,
-            ));
-        }
-        tokio::spawn(load_playlist_covers(
-            state.clone(),
-            ui.clone(),
-            PlaylistTarget::Home,
-            parts.shelf,
-            10,
-        ));
-        tokio::spawn(load_playlist_covers(
-            state.clone(),
-            ui.clone(),
-            PlaylistTarget::RecommendAll,
-            parts.recommend_all,
-            30,
-        ));
+        spawn_home_covers(state.clone(), ui.clone(), &home, epoch);
     });
 }
 
@@ -3628,23 +4018,35 @@ fn load_library(
                 catalog.library_playlists = ordered.clone();
                 catalog.library_recent = cached_recent.clone();
             }
+            let covers =
+                preload_library_covers(&ordered, &cached_recent, liked_header.as_ref()).await;
+            let spawn_ordered = ordered.clone();
+            let spawn_recent = cached_recent.clone();
+            let spawn_liked = liked_header.clone();
             update_ui(&ui, move |ui| {
                 let expanded = ui.get_library_playlists_expanded();
                 ui.set_library_playlists(ModelRc::from(Rc::new(VecModel::from(
-                    library_visible_playlists(&ordered, expanded),
+                    library_visible_playlists_with_covers(&ordered, expanded, &covers),
                 ))));
                 ui.set_library_common_count(common_count);
                 ui.set_library_playlists_total(ordered.len() as i32);
-                ui.set_library_tracks(ModelRc::from(Rc::new(VecModel::from(track_items_for_ui(
-                    &cached_recent,
-                )))));
+                ui.set_library_tracks(ModelRc::from(Rc::new(VecModel::from(
+                    track_items_with_covers(&cached_recent, TrackTarget::LibraryRecent, &covers),
+                ))));
                 if let Some(header) = &liked_header {
-                    ui.set_library_liked(library_liked_item(header));
+                    ui.set_library_liked(library_liked_item_with_covers(header, &covers));
                     ui.set_library_liked_ready(true);
                 } else {
                     ui.set_library_liked_ready(false);
                 }
             });
+            spawn_library_covers(
+                state.clone(),
+                ui.clone(),
+                spawn_ordered,
+                spawn_recent,
+                spawn_liked,
+            );
         }
 
         // Keep the current model as the fallback for section failures even
@@ -3715,21 +4117,36 @@ fn load_library(
                         }
                     }
                 }
-                let recent_covers = recent_tracks.clone();
-                let all_playlists = ordered_playlists.clone();
                 let liked_header = merged.liked_header.clone();
+                let covers = preload_library_covers(
+                    &ordered_playlists,
+                    &recent_tracks,
+                    liked_header.as_ref(),
+                )
+                .await;
+                let spawn_ordered = ordered_playlists.clone();
+                let spawn_recent = recent_tracks.clone();
+                let spawn_liked = liked_header.clone();
                 update_ui(&ui, move |ui| {
                     let expanded = ui.get_library_playlists_expanded();
                     ui.set_library_playlists(ModelRc::from(Rc::new(VecModel::from(
-                        library_visible_playlists(&ordered_playlists, expanded),
+                        library_visible_playlists_with_covers(
+                            &ordered_playlists,
+                            expanded,
+                            &covers,
+                        ),
                     ))));
                     ui.set_library_common_count(common_count);
                     ui.set_library_playlists_total(ordered_playlists.len() as i32);
                     ui.set_library_tracks(ModelRc::from(Rc::new(VecModel::from(
-                        track_items_for_ui(&recent_tracks),
+                        track_items_with_covers(
+                            &recent_tracks,
+                            TrackTarget::LibraryRecent,
+                            &covers,
+                        ),
                     ))));
                     if let Some(header) = &liked_header {
-                        ui.set_library_liked(library_liked_item(header));
+                        ui.set_library_liked(library_liked_item_with_covers(header, &covers));
                         ui.set_library_liked_ready(true);
                     } else {
                         ui.set_library_liked_ready(false);
@@ -3746,20 +4163,13 @@ fn load_library(
                         ui.set_status_text("".into());
                     }
                 });
-                tokio::spawn(load_track_covers(
+                spawn_library_covers(
                     state.clone(),
                     ui.clone(),
-                    TrackTarget::LibraryRecent,
-                    recent_covers,
-                    80,
-                ));
-                tokio::spawn(load_playlist_covers(
-                    state.clone(),
-                    ui.clone(),
-                    PlaylistTarget::Library,
-                    all_playlists,
-                    200,
-                ));
+                    spawn_ordered,
+                    spawn_recent,
+                    spawn_liked,
+                );
             }
             Err(error) => {
                 if state.session_epoch() == epoch
@@ -3788,7 +4198,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
     );
     paths::clean_audio_cache();
-    paths::trim_cover_cache(3000);
 
     let state = Arc::new(AppState::new());
     let runtime = Arc::new(
@@ -3829,6 +4238,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .map(|prefs| prefs.clone())
         .unwrap_or_default();
+    cover_cache::init(snapshot.cover_cache_limit_mb as u64);
     let audio = spawn_audio();
     let seek_preview: SeekPreviewSlot = Arc::new(Mutex::new(None));
     {
@@ -4068,6 +4478,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_low_power(snapshot.low_power);
     ui.set_show_translation(snapshot.show_translation);
     ui.set_cover_accent(snapshot.cover_accent);
+    ui.set_cover_cache_limit_mb(snapshot.cover_cache_limit_mb as i32);
+    ui.set_cover_cache_status(cover_cache::status_text().into());
     ui.set_dark_mode(snapshot.theme != "light");
     let _ = audio.tx.send(AudioCmd::Volume(snapshot.volume));
     ui.set_data_dir(paths::data_dir().display().to_string().into());
@@ -4767,6 +5179,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             if page == "home" {
                 load_home(&runtime, state.clone(), weak.clone(), catalog.clone());
+            }
+            if page == "settings" {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_cover_cache_limit_mb(cover_cache::limit_mb() as i32);
+                    ui.set_cover_cache_status(cover_cache::status_text().into());
+                }
             }
         });
     }
@@ -6200,6 +6618,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Duration::from_millis(2400),
                 );
             }
+        });
+    }
+
+    {
+        let weak = weak.clone();
+        let prefs = prefs.clone();
+        let runtime = runtime.clone();
+        ui.on_set_cover_cache_limit(move |value| {
+            let mb = cover_cache::normalize_limit_mb(value.max(0) as u64);
+            if let Ok(mut locked) = prefs.lock() {
+                locked.cover_cache_limit_mb = mb as u32;
+                save_prefs(&locked);
+            }
+            let ui_handle = weak.clone();
+            runtime.spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    cover_cache::set_limit_mb(mb);
+                    cover_cache::evict_now();
+                })
+                .await;
+                let status = cover_cache::status_text();
+                update_ui(&ui_handle, move |ui| {
+                    ui.set_cover_cache_limit_mb(mb as i32);
+                    ui.set_cover_cache_status(status.into());
+                });
+            });
+        });
+    }
+
+    {
+        let weak = weak.clone();
+        let runtime = runtime.clone();
+        ui.on_clear_cover_cache(move || {
+            let ui_handle = weak.clone();
+            runtime.spawn(async move {
+                let freed = tokio::task::spawn_blocking(cover_cache::clear)
+                    .await
+                    .unwrap_or(0);
+                let message = format!("已清空封面缓存（{}）", cover_cache::format_size(freed));
+                let status = cover_cache::status_text();
+                update_ui(&ui_handle, move |ui| {
+                    ui.set_cover_cache_status(status.into());
+                    set_status_temp(ui, message, Duration::from_millis(2400));
+                });
+            });
         });
     }
 
@@ -7719,6 +8182,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let result = ui.run();
     let position = current_position(&audio, &player, &generation);
     save_player(&player, position);
+    cover_cache::save_index();
     if let Err(error) = result {
         logger::log(
             "error",
@@ -7734,7 +8198,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        commit_detail_navigation, detail_share_url, filter_library_playlists,
+        commit_detail_navigation, cover_url, detail_share_url, filter_library_playlists,
         filter_library_tracks, lyric_index_at, manual_next_index, manual_prev_index,
         natural_next_index, playlist_id_from_input, qr_countdown_text, qr_poll_should_continue,
         qr_retry_delay, quality_label, set_queue_source, take_back_target, take_pending_report,
@@ -7749,6 +8213,24 @@ mod tests {
             text: text.to_string(),
             translation: None,
         }
+    }
+
+    #[test]
+    fn cover_urls_are_sized_and_distinct_in_the_disk_cache() {
+        let source = "https://p1.music.126.net/a.jpg?param=500y500";
+        assert_eq!(
+            cover_url(source, 256),
+            "https://p1.music.126.net/a.jpg?param=256y256"
+        );
+        assert_eq!(cover_url("", 256), "");
+        assert_ne!(
+            crate::cover_cache::file_name(&cover_url(source, 256), "png"),
+            crate::cover_cache::file_name(&cover_url(source, 500), "png")
+        );
+        assert_eq!(
+            crate::cover_cache::file_name(&cover_url(source, 256), "png"),
+            crate::cover_cache::file_name(&cover_url(source, 256), "png")
+        );
     }
 
     #[test]

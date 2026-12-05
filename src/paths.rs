@@ -30,35 +30,6 @@ pub fn cover_dir() -> PathBuf {
     dir
 }
 
-/// Keep the cover cache from growing without bound. Offline/streaming use can
-/// leave thousands of files; only the newest N are retained.
-pub fn trim_cover_cache(max_files: usize) {
-    let dir = cover_dir();
-    let Ok(entries) = fs::read_dir(&dir) else {
-        return;
-    };
-    let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            let meta = entry.metadata().ok()?;
-            if !meta.is_file() {
-                return None;
-            }
-            let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-            Some((modified, path))
-        })
-        .collect();
-    if files.len() <= max_files {
-        return;
-    }
-    files.sort_by_key(|(modified, _)| *modified);
-    let remove_count = files.len() - max_files;
-    for (_, path) in files.into_iter().take(remove_count) {
-        let _ = fs::remove_file(path);
-    }
-}
-
 /// Temporary, per-play audio files. Streaming the source to disk keeps the
 /// memory footprint independent of the track length (important for Hi-Res).
 pub fn audio_cache_dir() -> PathBuf {

@@ -947,13 +947,21 @@ component LyricView inherits Flickable {
         width: parent.width;
         height: root.line-height;
         background: line-tap.has-hover ? #ffffff08 : transparent;
+        // Fade whole lines by distance from the current one instead of
+        // painting dark masks over the blurred cover. The backdrop stays
+        // visible and the stage has no hard rectangular edge.
+        opacity: index == root.current ? 1.0
+            : (index == root.current + 1 || index == root.current - 1) ? 0.58
+            : (index == root.current + 2 || index == root.current - 2) ? 0.30
+            : 0.12;
+        animate opacity { duration: 220ms; easing: ease-out; }
         VerticalLayout {
             alignment: center;
             spacing: 2px;
             Text {
                 horizontal-stretch: 1;
                 text: line.text;
-                color: index == root.current ? #ffffff : #ffffff78;
+                color: index == root.current ? #ffffff : #ffffffd9;
                 font-size: index == root.current ? (line.long ? 27px : 38px) : 23px;
                 font-weight: index == root.current ? 700 : 400;
                 horizontal-alignment: center;
@@ -964,7 +972,7 @@ component LyricView inherits Flickable {
             if line.translation != "" && root.show-translation && !(index == root.current && line.long) : Text {
                 horizontal-stretch: 1;
                 text: line.translation;
-                color: index == root.current ? #ffffffa8 : #ffffff66;
+                color: index == root.current ? #ffffffa8 : #ffffffb8;
                 font-size: index == root.current ? 15px : 12px;
                 horizontal-alignment: center;
                 overflow: elide;
@@ -1031,6 +1039,8 @@ export component AppWindow inherits Window {
     in property <bool> low-power;
     in property <bool> show-translation: true;
     in property <bool> cover-accent: true;
+    in property <int> cover-cache-limit-mb: 256;
+    in property <string> cover-cache-status: "0 MB / 256 MB";
 
     // Models
     in property <[PlaylistItem]> playlists;
@@ -1211,6 +1221,8 @@ export component AppWindow inherits Window {
     callback set-low-power(bool);
     callback set-cover-accent(bool);
     callback set-show-translation(bool);
+    callback set-cover-cache-limit(int);
+    callback clear-cover-cache();
     callback open-log-folder();
     callback copy-login-diagnostics();
     callback open-player();
@@ -2469,6 +2481,33 @@ export component AppWindow inherits Window {
                                     }
                                 }
 
+                                Text { text: "封面缓存"; color: Theme.muted; font-size: 11px; font-weight: 650; letter-spacing: 1px; }
+                                Rectangle {
+                                    height: 116px;
+                                    border-radius: 16px;
+                                    background: Theme.surface-3;
+                                    VerticalLayout {
+                                        padding: 14px;
+                                        spacing: 10px;
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            cross-axis-alignment: center;
+                                            Text { text: "上限"; color: Theme.muted; font-size: 11px; width: 64px; }
+                                            PillButton { label: "128 MB"; primary: root.cover-cache-limit-mb == 128; clicked => { root.set-cover-cache-limit(128); } }
+                                            PillButton { label: "256 MB"; primary: root.cover-cache-limit-mb == 256; clicked => { root.set-cover-cache-limit(256); } }
+                                            PillButton { label: "512 MB"; primary: root.cover-cache-limit-mb == 512; clicked => { root.set-cover-cache-limit(512); } }
+                                            PillButton { label: "1 GB"; primary: root.cover-cache-limit-mb == 1024; clicked => { root.set-cover-cache-limit(1024); } }
+                                            PillButton { label: "2 GB"; primary: root.cover-cache-limit-mb == 2048; clicked => { root.set-cover-cache-limit(2048); } }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 12px;
+                                            cross-axis-alignment: center;
+                                            Text { text: "当前占用 " + root.cover-cache-status; color: Theme.text-soft; font-size: 11px; vertical-alignment: center; horizontal-stretch: 1; }
+                                            PillButton { label: "清空封面缓存"; width: 120px; clicked => { root.clear-cover-cache(); } }
+                                        }
+                                    }
+                                }
+
                                 Text { text: "Decro " + root.build-label + " · Slint 原生版 · 数据便携"; color: Theme.faint; font-size: 10px; horizontal-alignment: center; }
                                 }
                             }
@@ -3241,14 +3280,6 @@ export component AppWindow inherits Window {
                             root.lyric-scroll-y = root.lyric-y-for(index);
                             root.seek-lyric(time);
                         }
-                    }
-                    Rectangle {
-                        x: 0; y: 0; width: 100%; height: 52px;
-                        background: @linear-gradient(180deg, #090a0ce8 0%, #090a0c00 100%);
-                    }
-                    Rectangle {
-                        x: 0; y: parent.height - 52px; width: 100%; height: 52px;
-                        background: @linear-gradient(180deg, #090a0c00 0%, #090a0ce8 100%);
                     }
                 }
                 }
