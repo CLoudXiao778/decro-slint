@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::netease::{HomeFeed, PlaylistDto, TrackDto};
 
-const CACHE_VERSION: u32 = 3;
+const CACHE_VERSION: u32 = 4;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -88,6 +88,32 @@ pub fn clear() {
     let _ = fs::remove_file(cache_path());
 }
 
+/// A cached home page is only a first-frame snapshot. Every launch/refresh
+/// still fetches fresh data, and section-level failures keep the old values.
+pub fn merge_home(cached: &HomeFeed, mut fresh: HomeFeed) -> HomeFeed {
+    if fresh.recommended.is_empty() {
+        fresh.recommended = cached.recommended.clone();
+    }
+    if fresh.feature.is_none() {
+        fresh.feature = cached.feature.clone();
+    }
+    if fresh.new_songs.is_empty() {
+        fresh.new_songs = cached.new_songs.clone();
+    }
+    if fresh.daily.is_empty() {
+        fresh.daily = cached.daily.clone();
+    }
+    fresh
+}
+
+/// Never pin an empty shelf for a whole day. New songs failing is the common
+/// case; a missing recommendation/daily block is also not worth caching.
+pub fn is_cacheable(home: &HomeFeed, logged_in: bool) -> bool {
+    !home.recommended.is_empty()
+        && !home.new_songs.is_empty()
+        && (!logged_in || (home.feature.is_some() && !home.daily.is_empty()))
+}
+
 /// Cache day used by the home page. NetEase refreshes the daily
 /// recommendations at 06:00 local time, so a launch at 05:00 still belongs to
 /// the previous recommendation day.
@@ -141,5 +167,97 @@ fn days_in_month(year: i32, month: u32) -> u32 {
             }
         }
         _ => 30,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_cacheable, merge_home};
+    use crate::netease::{HomeFeed, PlaylistDto, TrackDto};
+
+    fn track(id: &str) -> TrackDto {
+        TrackDto {
+            id: id.to_string(),
+            name: id.to_string(),
+            artist: "artist".to_string(),
+            artist_id: "1".to_string(),
+            artists: Vec::new(),
+            album: "album".to_string(),
+            album_id: "2".to_string(),
+            duration_ms: 1000,
+            cover_url: String::new(),
+            fee: 0,
+            quality: String::new(),
+        }
+    }
+
+    fn playlist(id: &str) -> PlaylistDto {
+        PlaylistDto {
+            id: id.to_string(),
+            name: id.to_string(),
+            cover_url: String::new(),
+            track_count: 1,
+            play_count: 0,
+            description: String::new(),
+            creator: String::new(),
+            special_type: 0,
+            update_time: 0,
+            subscribed: false,
+            tracks: Vec::new(),
+        }
+    }
+
+    fn home(new_songs: Vec<TrackDto>, daily: Vec<TrackDto>) -> HomeFeed {
+        HomeFeed {
+            recommended: vec![playlist("p1")],
+            feature: Some(playlist("feature")),
+            new_songs,
+            daily,
+            recent: Vec::new(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn empty_new_songs_is_not_cacheable() {
+        assert!(!is_cacheable(&home(Vec::new(), vec![track("d1")]), true));
+        assert!(is_cacheable(
+            &home(vec![track("n1")], vec![track("d1")]),
+            true
+        ));
+    }
+
+    #[test]
+    fn failed_new_songs_section_keeps_cached_values() {
+        let cached = home(vec![track("old")], vec![track("daily-old")]);
+        let fresh = HomeFeed {
+            recommended: vec![playlist("fresh")],
+            feature: None,
+            new_songs: Vec::new(),
+            daily: Vec::new(),
+            recent: Vec::new(),
+            error: Some("新歌：网络错误".to_string()),
+        };
+        let merged = merge_home(&cached, fresh);
+        assert_eq!(merged.recommended[0].id, "fresh");
+        assert_eq!(merged.feature.as_ref().unwrap().id, "feature");
+        assert_eq!(merged.new_songs[0].id, "old");
+        assert_eq!(merged.daily[0].id, "daily-old");
+    }
+
+    #[test]
+    fn failed_recommendation_section_keeps_cached_values() {
+        let cached = home(vec![track("old")], vec![track("daily")]);
+        let fresh = HomeFeed {
+            recommended: Vec::new(),
+            feature: Some(playlist("feature")),
+            new_songs: vec![track("new")],
+            daily: vec![track("daily")],
+            recent: Vec::new(),
+            error: Some("推荐：网络错误".to_string()),
+        };
+        let merged = merge_home(&cached, fresh);
+        assert_eq!(merged.recommended[0].id, "p1");
+        assert_eq!(merged.new_songs[0].id, "new");
     }
 }

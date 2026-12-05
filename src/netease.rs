@@ -56,6 +56,11 @@ pub struct LibraryData {
     pub playlists: Vec<PlaylistDto>,
     pub recent: Vec<TrackDto>,
     pub liked: Option<PlaylistDto>,
+    /// Section-level success flags. A failed section returns an empty list,
+    /// and the caller keeps the previous snapshot instead of clearing the page.
+    pub playlists_ok: bool,
+    pub recent_ok: bool,
+    pub liked_ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -1223,6 +1228,7 @@ pub async fn library_data(state: &AppState) -> Result<LibraryData, String> {
     );
 
     let mut errors = Vec::new();
+    let playlists_ok = playlists_result.is_ok();
     let playlists = match playlists_result {
         Ok(value) => playlists_from(value.get("playlist")),
         Err(error) => {
@@ -1230,6 +1236,7 @@ pub async fn library_data(state: &AppState) -> Result<LibraryData, String> {
             Vec::new()
         }
     };
+    let recent_ok = recent_result.is_ok();
     let recent = match recent_result {
         Ok(list) => list,
         Err(error) => {
@@ -1248,9 +1255,13 @@ pub async fn library_data(state: &AppState) -> Result<LibraryData, String> {
         })
         .cloned();
 
+    let mut liked_ok = false;
     let liked = match liked_summary {
         Some(summary) => match fetch_playlist_detail(&state, &summary.id).await {
-            Ok(playlist) => Some(playlist),
+            Ok(playlist) => {
+                liked_ok = true;
+                Some(playlist)
+            }
             Err(error) => {
                 errors.push(format!("我喜欢的音乐：{error}"));
                 None
@@ -1263,6 +1274,9 @@ pub async fn library_data(state: &AppState) -> Result<LibraryData, String> {
         playlists,
         recent,
         liked,
+        playlists_ok,
+        recent_ok,
+        liked_ok,
         error: if errors.is_empty() {
             None
         } else {
@@ -1568,7 +1582,8 @@ fn parse_lrc(text: &str) -> Vec<(f64, String)> {
     let offset = offset_ms / 1000.0;
     if offset != 0.0 {
         for line in &mut lines {
-            line.0 = (line.0 + offset).max(0.0);
+            // LRC convention: a positive offset moves lyrics earlier.
+            line.0 = (line.0 - offset).max(0.0);
         }
     }
     lines
@@ -1584,7 +1599,229 @@ fn parse_lrc_time(tag: &str) -> Option<f64> {
     time.is_finite().then_some(time)
 }
 
-pub async fn lyric(state: &AppState, id: String) -> Result<LyricData, String> {
+/// Chinese/role keywords that are only trusted when the line has a colon,
+/// e.g. `作词 : 周杰伦`. Deliberately a conservative subset: a false positive
+/// here would delete a real lyric line.
+const HARD_CREDIT_KEYWORDS: &[&str] = &[
+    "作词",
+    "作曲",
+    "编曲",
+    "制作人",
+    "制作",
+    "监制",
+    "出品",
+    "发行",
+    "混音",
+    "母带",
+    "录音",
+    "和声",
+    "吉他",
+    "贝斯",
+    "鼓",
+    "键盘",
+    "弦乐",
+    "编程",
+    "统筹",
+    "企划",
+    "封面",
+    "文案",
+    "版权",
+    "词",
+    "曲",
+    "OP",
+    "SP",
+];
+
+/// English credit/copyright markers are weak: they are only removed inside a
+/// head/tail block that already has a hard keyword anchor.
+const WEAK_CREDIT_MARKERS: &[&str] = &[
+    "written by",
+    "lyrics by",
+    "composed by",
+    "produced by",
+    "arranged by",
+    "mixed by",
+    "mastered by",
+    "recorded by",
+    "recording engineer",
+    "mixing engineer",
+    "mastering engineer",
+    "executive producer",
+    "producer",
+    "guitar",
+    "bass",
+    "drums",
+    "keyboards",
+    "strings",
+    "vocals",
+    "backing vocals",
+    "copyright",
+    "isrc",
+    "phonographic",
+    "studio",
+    "op:",
+    "sp:",
+];
+
+fn trim_info_text(text: &str) -> &str {
+    text.trim().trim_matches(|character: char| {
+        matches!(
+            character,
+            '《' | '》'
+                | '"'
+                | '\''
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '('
+                | ')'
+                | '（'
+                | '）'
+                | '['
+                | ']'
+                | '【'
+                | '】'
+        )
+    })
+}
+
+fn normalized_info_text(text: &str) -> String {
+    let mut out = String::new();
+    let mut last_space = false;
+    for character in trim_info_text(text).chars().flat_map(char::to_lowercase) {
+        if character.is_whitespace() {
+            if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+        } else {
+            out.push(character);
+            last_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn is_hard_credit(text: &str) -> bool {
+    let text = text.trim_start();
+    let lower = text.to_ascii_lowercase();
+    for keyword in HARD_CREDIT_KEYWORDS {
+        let (rest, matched) = if keyword.is_ascii() {
+            let keyword = keyword.to_ascii_lowercase();
+            (lower.strip_prefix(keyword.as_str()), true)
+        } else {
+            (text.strip_prefix(keyword), true)
+        };
+        if matched {
+            if let Some(rest) = rest {
+                let rest = rest.trim_start();
+                if rest.starts_with(':') || rest.starts_with('：') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_weak_credit(text: &str) -> bool {
+    let lower = text.trim_start().to_ascii_lowercase();
+    if lower.contains('℗') || lower.contains('©') {
+        return true;
+    }
+    if text.contains("未经许可") || text.contains("不得翻唱") {
+        return true;
+    }
+    WEAK_CREDIT_MARKERS
+        .iter()
+        .any(|marker| lower.starts_with(marker))
+}
+
+fn split_title_artist(text: &str) -> Option<(&str, &str)> {
+    for separator in [" - ", " – ", " — ", "－", "–", "—"] {
+        if let Some((left, right)) = text.split_once(separator) {
+            let left = trim_info_text(left);
+            let right = trim_info_text(right);
+            if !left.is_empty() && !right.is_empty() {
+                return Some((left, right));
+            }
+        }
+    }
+    None
+}
+
+fn artist_parts(text: &str) -> Vec<String> {
+    text.split(['/', '&', ',', '、', ';', '；'])
+        .map(normalized_info_text)
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// A title line is only removed when it is exactly `title - artist` (both
+/// sides must match); merely containing the song name is not enough.
+fn is_title_line(text: &str, title: &str, artist: &str) -> bool {
+    if title.trim().is_empty() || artist.trim().is_empty() {
+        return false;
+    }
+    let Some((left, right)) = split_title_artist(text) else {
+        return false;
+    };
+    let title = normalized_info_text(title);
+    let left = normalized_info_text(left);
+    if left != title {
+        return false;
+    }
+    let expected = artist_parts(artist);
+    let actual = artist_parts(right);
+    expected
+        .iter()
+        .any(|artist| actual.iter().any(|candidate| candidate == artist))
+}
+
+fn is_info_line(text: &str, title: &str, artist: &str) -> bool {
+    is_hard_credit(text) || is_weak_credit(text) || is_title_line(text, title, artist)
+}
+
+/// Remove credit/copyright blocks from the head and tail only. A block is a
+/// contiguous run of info-looking lines; it is removed only when it contains
+/// at least one hard keyword anchor. Body lines are never touched.
+fn filter_info_lines(lines: &mut Vec<(f64, String)>, title: &str, artist: &str) {
+    let mut head_end = 0usize;
+    let mut head_has_hard = false;
+    while head_end < lines.len() {
+        let text = &lines[head_end].1;
+        if !is_info_line(text, title, artist) {
+            break;
+        }
+        head_has_hard |= is_hard_credit(text);
+        head_end += 1;
+    }
+    if head_has_hard {
+        lines.drain(..head_end);
+    }
+
+    let mut tail_start = lines.len();
+    let mut tail_has_hard = false;
+    while tail_start > 0 {
+        let text = &lines[tail_start - 1].1;
+        if !is_info_line(text, title, artist) {
+            break;
+        }
+        tail_has_hard |= is_hard_credit(text);
+        tail_start -= 1;
+    }
+    if tail_has_hard {
+        lines.truncate(tail_start);
+    }
+}
+
+pub async fn lyric(
+    state: &AppState,
+    id: String,
+    title: String,
+    artist: String,
+) -> Result<LyricData, String> {
     let value = get_json(
         &state,
         "/api/song/lyric",
@@ -1606,12 +1843,16 @@ pub async fn lyric(state: &AppState, id: String) -> Result<LyricData, String> {
         .and_then(Value::as_str)
         .unwrap_or("");
 
+    let mut translated_lines = parse_lrc(translated);
+    filter_info_lines(&mut translated_lines, &title, &artist);
     let mut translations: BTreeMap<i64, String> = BTreeMap::new();
-    for (time, text) in parse_lrc(translated) {
+    for (time, text) in translated_lines {
         translations.insert((time * 1000.0).round() as i64, text);
     }
 
-    let lines = parse_lrc(original)
+    let mut parsed = parse_lrc(original);
+    filter_info_lines(&mut parsed, &title, &artist);
+    let lines = parsed
         .into_iter()
         .map(|(time, text)| {
             let key = (time * 1000.0).round() as i64;
@@ -1654,7 +1895,9 @@ pub async fn report_play_start(
 #[derive(Clone, Debug)]
 pub struct ResolvedSong {
     pub url: String,
-    pub level: String,
+    /// Quality level the server actually granted, not the requested tier.
+    pub actual_level: String,
+    pub br: u64,
     pub trial: bool,
 }
 
@@ -1678,12 +1921,13 @@ pub async fn resolve_song_url(
     let cache_key = format!("{}:{id}", requested_level.unwrap_or("auto"));
 
     if let Ok(cache) = state.url_cache.lock() {
-        if let Some((url, level, trial, at)) = cache.get(&cache_key) {
-            if at.elapsed() < Duration::from_secs(240) {
+        if let Some(entry) = cache.get(&cache_key) {
+            if entry.at.elapsed() < Duration::from_secs(240) {
                 return Ok(ResolvedSong {
-                    url: url.clone(),
-                    level: level.clone(),
-                    trial: *trial,
+                    url: entry.url.clone(),
+                    actual_level: entry.actual_level.clone(),
+                    br: entry.br,
+                    trial: entry.trial,
                 });
             }
         }
@@ -1704,7 +1948,7 @@ pub async fn resolve_song_url(
         let mut last_error = String::new();
         for level in levels.iter().map(String::as_str) {
             match crate::libnetease::song_url(&id_owned, level) {
-                Ok((url, trial)) => return Ok((url, level.to_string(), trial)),
+                Ok(song) => return Ok(song),
                 Err(error) => {
                     crate::logger::log(
                         "debug",
@@ -1724,11 +1968,11 @@ pub async fn resolve_song_url(
     .await
     .map_err(|e| format!("音源解析线程失败: {e}"))??;
 
-    let (url, level, trial) = resolved;
-    let url = url
+    let url = resolved
+        .url
         .strip_prefix("http://")
         .map(|rest| format!("https://{rest}"))
-        .unwrap_or_else(|| url.to_string());
+        .unwrap_or_else(|| resolved.url.clone());
     let parsed = reqwest::Url::parse(&url).map_err(|_| "音源地址格式异常".to_string())?;
     if parsed.scheme() != "https" {
         return Err("音源地址必须使用 HTTPS".to_string());
@@ -1744,26 +1988,47 @@ pub async fn resolve_song_url(
         "debug",
         "song",
         &format!(
-            "id={} url_host={} level={level} trial={trial}",
+            "id={} url_host={} level={} br={} trial={}",
             id,
             reqwest::Url::parse(&url)
                 .ok()
                 .and_then(|parsed| parsed.host_str().map(str::to_string))
-                .unwrap_or_else(|| "?".to_string())
+                .unwrap_or_else(|| "?".to_string()),
+            resolved.actual_level,
+            resolved.br,
+            resolved.trial
         ),
     );
     if let Ok(mut cache) = state.url_cache.lock() {
         cache.insert(
             cache_key,
-            (url.clone(), level.clone(), trial, Instant::now()),
+            crate::state::CachedSongUrl {
+                url: url.clone(),
+                actual_level: resolved.actual_level.clone(),
+                br: resolved.br,
+                trial: resolved.trial,
+                at: Instant::now(),
+            },
         );
     }
-    Ok(ResolvedSong { url, level, trial })
+    Ok(ResolvedSong {
+        url,
+        actual_level: resolved.actual_level,
+        br: resolved.br,
+        trial: resolved.trial,
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_lrc;
+    use super::{filter_info_lines, parse_lrc};
+
+    fn lines(items: &[(f64, &str)]) -> Vec<(f64, String)> {
+        items
+            .iter()
+            .map(|(time, text)| (*time, (*text).to_string()))
+            .collect()
+    }
 
     #[test]
     fn lrc_handles_multiple_timestamps() {
@@ -1775,10 +2040,24 @@ mod tests {
     }
 
     #[test]
-    fn lrc_applies_offset() {
+    fn lrc_positive_offset_moves_lyrics_earlier() {
         let lines = parse_lrc("[offset:500]\n[00:01.00]hello");
         assert_eq!(lines.len(), 1);
+        assert!((lines[0].0 - 0.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn lrc_negative_offset_moves_lyrics_later() {
+        let lines = parse_lrc("[offset:-500]\n[00:01.00]hello");
+        assert_eq!(lines.len(), 1);
         assert!((lines[0].0 - 1.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn lrc_offset_never_moves_before_zero() {
+        let lines = parse_lrc("[offset:5000]\n[00:01.00]hello");
+        assert_eq!(lines.len(), 1);
+        assert!((lines[0].0 - 0.0).abs() < 0.001);
     }
 
     #[test]
@@ -1786,5 +2065,91 @@ mod tests {
         let lines = parse_lrc("[NaN:0]bad\n[inf:0]bad\n[00:01.00]good");
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].1, "good");
+    }
+
+    #[test]
+    fn lrc_filters_head_credits_but_keeps_interior_production_line() {
+        let mut lines = lines(&[
+            (0.0, "作词 : 周杰伦"),
+            (1.0, "作曲 : 周杰伦"),
+            (2.0, "编曲 : 钟兴民"),
+            (3.0, "制作人：周杰伦"),
+            (28.95, "故事的小黄花"),
+            (30.0, "制作：梦境"),
+            (32.0, "雨渐渐大到我看你不见"),
+        ]);
+        filter_info_lines(&mut lines, "晴天", "周杰伦");
+        let texts: Vec<&str> = lines.iter().map(|(_, text)| text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["故事的小黄花", "制作：梦境", "雨渐渐大到我看你不见"]
+        );
+    }
+
+    #[test]
+    fn lrc_filters_title_line_and_tail_copyright() {
+        let mut lines = lines(&[
+            (0.0, "晴天 - 周杰伦"),
+            (1.0, "作词 : 周杰伦"),
+            (2.0, "作曲 : 周杰伦"),
+            (10.0, "故事的小黄花"),
+            (200.0, "版权：北京某公司"),
+        ]);
+        filter_info_lines(&mut lines, "晴天", "周杰伦");
+        let texts: Vec<&str> = lines.iter().map(|(_, text)| text.as_str()).collect();
+        assert_eq!(texts, vec!["故事的小黄花"]);
+    }
+
+    #[test]
+    fn lrc_requires_both_title_sides_to_match() {
+        let mut lines = lines(&[(0.0, "晴天"), (1.0, "晴天 - 某翻唱歌手"), (2.0, "故事")]);
+        filter_info_lines(&mut lines, "晴天", "周杰伦");
+        assert_eq!(lines.len(), 3);
+    }
+
+    #[test]
+    fn lrc_keeps_weak_english_block_without_hard_anchor() {
+        let mut lines = lines(&[
+            (0.0, "Produced by the pain"),
+            (1.0, "I keep moving on"),
+            (2.0, "Written by the night"),
+        ]);
+        filter_info_lines(&mut lines, "Pain", "Someone");
+        assert_eq!(lines.len(), 3);
+    }
+
+    #[test]
+    fn lrc_filters_english_credits_after_a_hard_anchor() {
+        let mut lines = lines(&[
+            (0.0, "作词 : 周杰伦"),
+            (1.0, "Written by Jay Chou"),
+            (2.0, "Produced by Someone"),
+            (3.0, "故事的小黄花"),
+        ]);
+        filter_info_lines(&mut lines, "晴天", "周杰伦");
+        let texts: Vec<&str> = lines.iter().map(|(_, text)| text.as_str()).collect();
+        assert_eq!(texts, vec!["故事的小黄花"]);
+    }
+
+    #[test]
+    fn lrc_keeps_body_credit_words() {
+        let mut lines = lines(&[
+            (0.0, "作词 : 周杰伦"),
+            (1.0, "故事的小黄花"),
+            (2.0, "Written by the pain"),
+            (3.0, "晴天 - 周杰伦"),
+            (4.0, "雨渐渐大到我看你不见"),
+        ]);
+        filter_info_lines(&mut lines, "晴天", "周杰伦");
+        let texts: Vec<&str> = lines.iter().map(|(_, text)| text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "故事的小黄花",
+                "Written by the pain",
+                "晴天 - 周杰伦",
+                "雨渐渐大到我看你不见"
+            ]
+        );
     }
 }

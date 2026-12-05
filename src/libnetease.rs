@@ -617,7 +617,81 @@ pub fn album_detail(id: &str) -> Result<Value, String> {
     Ok(json)
 }
 
-pub fn song_url(id: &str, level: &str) -> Result<(String, bool), String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SongUrl {
+    pub url: String,
+    /// Quality level the server actually granted. This can be lower than the
+    /// requested tier when the account/region does not allow the higher one.
+    pub actual_level: String,
+    /// Actual bitrate reported by the server (0 when unknown).
+    pub br: u64,
+    pub trial: bool,
+    pub code: i64,
+}
+
+/// Parse a `player/url/v1` response. Extracted from `song_url` so the
+/// requested/actual quality rules can be tested without network access.
+pub fn parse_song_url_response(
+    id: &str,
+    json: &Value,
+    requested_level: &str,
+    transport_code: i64,
+) -> Result<SongUrl, String> {
+    let trial = json
+        .pointer("/data/0/freeTrialInfo")
+        .is_some_and(|value| !value.is_null());
+    let level = json
+        .pointer("/data/0/level")
+        .and_then(Value::as_str)
+        .filter(|level| !level.is_empty())
+        .unwrap_or(requested_level)
+        .to_string();
+    let br = json
+        .pointer("/data/0/br")
+        .and_then(|value| {
+            value
+                .as_u64()
+                .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+        })
+        .unwrap_or(0);
+    let inner_code = json
+        .pointer("/data/0/code")
+        .and_then(Value::as_i64)
+        .unwrap_or(transport_code);
+    if let Some(url) = json
+        .pointer("/data/0/url")
+        .and_then(Value::as_str)
+        .filter(|url| !url.is_empty())
+    {
+        // A trial URL is still playable, but the caller must know so it
+        // can show "试听" instead of the requested quality.
+        return Ok(SongUrl {
+            url: url.to_string(),
+            actual_level: level,
+            br,
+            trial,
+            code: inner_code,
+        });
+    }
+    if trial {
+        return Err("该歌曲仅提供试听片段（需要会员）".to_string());
+    }
+    if transport_code == 301 || inner_code == 301 {
+        crate::logger::log(
+            "warn",
+            "auth",
+            &format!("need login song-url id={id} code=301"),
+        );
+    }
+    Err(json
+        .pointer("/data/0/message")
+        .and_then(Value::as_str)
+        .filter(|message| !message.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("该歌曲暂不可播放（code={inner_code}）")))
+}
+
+pub fn song_url(id: &str, level: &str) -> Result<SongUrl, String> {
     init();
     unsafe {
         let resp = ne_song_url_v1(cstring(id).as_ptr(), cstring(level).as_ptr());
@@ -629,42 +703,10 @@ pub fn song_url(id: &str, level: &str) -> Result<(String, bool), String> {
         );
         let json: Value =
             serde_json::from_str(&body).map_err(|e| format!("音源响应格式异常: {e}"))?;
-        let trial = json
-            .pointer("/data/0/freeTrialInfo")
-            .is_some_and(|value| !value.is_null());
-        if let Some(url) = json
-            .pointer("/data/0/url")
-            .and_then(Value::as_str)
-            .filter(|url| !url.is_empty())
-        {
-            // A trial URL is still playable, but the caller must know so it
-            // can show "试听" instead of the requested quality.
-            return Ok((url.to_string(), trial));
-        }
-        if trial {
-            return Err("该歌曲仅提供试听片段（需要会员）".to_string());
-        }
-        let inner_code = json
-            .pointer("/data/0/code")
-            .and_then(Value::as_i64)
-            .unwrap_or(code);
-        if code == 301 || inner_code == 301 {
-            crate::logger::log(
-                "warn",
-                "auth",
-                &format!("need login song-url id={id} code=301"),
-            );
-        }
-        let message = json
-            .pointer("/data/0/message")
-            .and_then(Value::as_str)
-            .filter(|message| !message.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("该歌曲暂不可播放（code={inner_code}）"));
-        if !err.is_empty() {
-            Err(err)
-        } else {
-            Err(message)
+        match parse_song_url_response(id, &json, level, code) {
+            Ok(song) => Ok(song),
+            Err(_message) if !err.is_empty() => Err(err),
+            Err(message) => Err(message),
         }
     }
 }
@@ -970,4 +1012,66 @@ unsafe fn alloc_bytes(bytes: &[u8]) -> *mut c_char {
 
 unsafe fn alloc_c_string(value: &str) -> *mut c_char {
     alloc_bytes(value.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_song_url_response;
+    use serde_json::json;
+
+    #[test]
+    fn song_url_reads_actual_level_and_bitrate() {
+        let response = json!({
+            "data": [{
+                "url": "https://m7.music.126.net/test.mp3",
+                "level": "standard",
+                "br": 128000,
+                "code": 200
+            }]
+        });
+        let song = parse_song_url_response("1", &response, "hires", 200).unwrap();
+        assert_eq!(song.actual_level, "standard");
+        assert_eq!(song.br, 128000);
+        assert!(!song.trial);
+    }
+
+    #[test]
+    fn song_url_falls_back_to_requested_level_when_missing() {
+        let response = json!({
+            "data": [{
+                "url": "https://m7.music.126.net/test.flac",
+                "code": 200
+            }]
+        });
+        let song = parse_song_url_response("2", &response, "lossless", 200).unwrap();
+        assert_eq!(song.actual_level, "lossless");
+        assert_eq!(song.br, 0);
+    }
+
+    #[test]
+    fn song_url_marks_trial_without_rejecting_url() {
+        let response = json!({
+            "data": [{
+                "url": "https://m7.music.126.net/trial.mp3",
+                "level": "standard",
+                "freeTrialInfo": {"start": 0, "end": 30}
+            }]
+        });
+        let song = parse_song_url_response("3", &response, "exhigh", 200).unwrap();
+        assert!(song.trial);
+        assert_eq!(song.actual_level, "standard");
+    }
+
+    #[test]
+    fn song_url_reports_missing_url() {
+        let response = json!({
+            "data": [{
+                "level": "standard",
+                "code": 404,
+                "message": "资源不存在"
+            }]
+        });
+        let error = parse_song_url_response("4", &response, "exhigh", 200).unwrap_err();
+        assert!(error.contains("资源不存在"));
+    }
 }

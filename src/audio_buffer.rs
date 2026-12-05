@@ -27,6 +27,28 @@ const IDLE_SLEEP: Duration = Duration::from_millis(20);
 const PREFILL_TIMEOUT: Duration = Duration::from_secs(3);
 const SEEK_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Why the decoded stream stopped. `Eof` means the decoder reached the end
+/// that the container advertises; `DecodeFailed` means it stopped early
+/// (truncated file / decode error folded into EOF by rodio).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndReason {
+    Eof,
+    DecodeFailed,
+}
+
+/// Treat the end as natural unless the decoder reached EOF clearly before the
+/// advertised duration. Rodio 0.20 turns mid-file decode errors into `None`,
+/// so comparing the produced position with the known duration is the only
+/// reliable signal available at this layer.
+pub fn natural_end(position: f32, duration: Option<f32>) -> bool {
+    match duration {
+        Some(duration) if duration.is_finite() && duration > 0.5 => {
+            position.is_finite() && position + 2.0 >= duration
+        }
+        _ => true,
+    }
+}
+
 struct State {
     samples: VecDeque<i16>,
     finished: bool,
@@ -61,6 +83,15 @@ pub struct PrefetchSource {
     underrun_logged: bool,
     seeking: bool,
     silence_left: usize,
+    /// Set once when the decoder reaches EOF, after comparing the playback
+    /// position with the advertised duration so callers can distinguish a
+    /// natural end from a truncated/corrupt file.
+    end_state: Arc<Mutex<Option<EndReason>>>,
+    /// Position of the last successful seek; emitted samples are counted on
+    /// top of it to estimate the current position without trusting rodio's
+    /// post-EOF position tracking.
+    base_position: f64,
+    emitted_samples: u64,
 }
 
 impl PrefetchSource {
@@ -142,6 +173,39 @@ impl PrefetchSource {
             underrun_logged: false,
             seeking: false,
             silence_left: 0,
+            end_state: Arc::new(Mutex::new(None)),
+            base_position: 0.0,
+            emitted_samples: 0,
+        }
+    }
+
+    /// Shared end-reason slot, read by the audio control thread after the sink
+    /// reports `empty()`.
+    pub fn end_state(&self) -> Arc<Mutex<Option<EndReason>>> {
+        self.end_state.clone()
+    }
+
+    fn position_estimate(&self) -> f64 {
+        let frames_per_second = (self.sample_rate as u64).saturating_mul(self.channels as u64);
+        if frames_per_second == 0 {
+            return self.base_position;
+        }
+        self.base_position + self.emitted_samples as f64 / frames_per_second as f64
+    }
+
+    fn record_end(&self) {
+        let reason = if natural_end(
+            self.position_estimate() as f32,
+            self.total_duration.map(|duration| duration.as_secs_f32()),
+        ) {
+            EndReason::Eof
+        } else {
+            EndReason::DecodeFailed
+        };
+        if let Ok(mut slot) = self.end_state.lock() {
+            if slot.is_none() {
+                *slot = Some(reason);
+            }
         }
     }
 }
@@ -176,6 +240,7 @@ impl PrefetchSource {
         if self.chunk_pos < self.chunk.len() {
             let sample = self.chunk[self.chunk_pos];
             self.chunk_pos += 1;
+            self.emitted_samples = self.emitted_samples.saturating_add(1);
             return Some(sample);
         }
 
@@ -189,10 +254,12 @@ impl PrefetchSource {
             Err(TryLockError::Poisoned(_)) => return None,
         };
         if state.samples.is_empty() {
-            // `finished` covers EOF and unrecoverable seek failures. The
-            // `error` guard only applies when the decode thread itself could
-            // not be started, where skipping the whole queue would be worse.
+            // `finished` covers EOF and a decoder thread that could not be
+            // started. Rodio folds mid-file decode errors into EOF, so the
+            // end reason is derived from the produced position vs. duration.
             if state.finished && state.error.is_none() {
+                drop(state);
+                self.record_end();
                 return None;
             }
             let seeking = self.seeking;
@@ -211,6 +278,7 @@ impl PrefetchSource {
         *silence_left = 0;
         self.seeking = false;
         self.underrun_logged = false;
+        self.emitted_samples = self.emitted_samples.saturating_add(1);
         self.chunk.first().copied()
     }
 }
@@ -237,6 +305,9 @@ impl Source for PrefetchSource {
         self.chunk_pos = 0;
         self.silence_left = 0;
         self.seeking = true;
+        if let Ok(mut slot) = self.end_state.lock() {
+            *slot = None;
+        }
 
         let mut state = match self.shared.state.lock() {
             Ok(state) => state,
@@ -273,13 +344,20 @@ impl Source for PrefetchSource {
                 });
             }
         }
-        if state.stop {
+        let result = state.seek_result.take();
+        let stopped = state.stop;
+        drop(state);
+        if stopped {
             return Err(SeekError::NotSupported {
                 underlying_source: "PrefetchSource",
             });
         }
-        match state.seek_result.take() {
-            Some(Ok(())) => Ok(()),
+        match result {
+            Some(Ok(())) => {
+                self.base_position = pos.as_secs_f64();
+                self.emitted_samples = 0;
+                Ok(())
+            }
             Some(Err(error)) => {
                 crate::logger::log("warn", "audio", &format!("prefetch seek failed: {error}"));
                 Err(SeekError::NotSupported {
@@ -415,12 +493,15 @@ fn decode_ahead(decoder: &mut Decoder<BufReader<File>>, shared: &Shared) {
                             break;
                         }
                     }
-                } else if let Ok(mut state) = shared.state.lock() {
-                    // The decoder cannot seek here. End the stream so the
-                    // player advances instead of emitting silence forever;
-                    // try_seek still reports the error to the caller.
-                    state.finished = true;
-                    state.samples.clear();
+                } else {
+                    // The decoder cannot seek here, but this must not end the
+                    // stream: the player keeps the current track and the
+                    // control thread surfaces the seek error to the user.
+                    crate::logger::log(
+                        "warn",
+                        "audio",
+                        &format!("decoder seek failed for {target:?}: {result:?}"),
+                    );
                 }
                 if let Ok(mut state) = shared.state.lock() {
                     state.seek_result = Some(result);
@@ -434,5 +515,30 @@ fn decode_ahead(decoder: &mut Decoder<BufReader<File>>, shared: &Shared) {
                 decode_chunk(decoder, &mut chunk, shared);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::natural_end;
+
+    #[test]
+    fn natural_end_accepts_position_at_or_past_duration() {
+        assert!(natural_end(180.0, Some(180.0)));
+        assert!(natural_end(179.0, Some(180.0)));
+        assert!(natural_end(181.0, Some(180.0)));
+    }
+
+    #[test]
+    fn natural_end_rejects_early_eof() {
+        assert!(!natural_end(30.0, Some(240.0)));
+        assert!(!natural_end(0.0, Some(3.0)));
+    }
+
+    #[test]
+    fn natural_end_accepts_unknown_or_invalid_duration() {
+        assert!(natural_end(10.0, None));
+        assert!(natural_end(10.0, Some(0.0)));
+        assert!(natural_end(10.0, Some(f32::NAN)));
     }
 }

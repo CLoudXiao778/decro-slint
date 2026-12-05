@@ -7,7 +7,7 @@ pub const API_BASE: &str = "https://music.163.com";
 pub const USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Account {
     pub user_id: String,
@@ -25,11 +25,20 @@ pub fn is_allowed_audio_host(host: &str) -> bool {
         || host.ends_with(".127.net")
 }
 
+#[derive(Clone, Debug)]
+pub struct CachedSongUrl {
+    pub url: String,
+    pub actual_level: String,
+    pub br: u64,
+    pub trial: bool,
+    pub at: Instant,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub cookies: Arc<Mutex<Option<String>>>,
     pub account: Arc<Mutex<Option<Account>>>,
-    pub url_cache: Arc<Mutex<HashMap<String, (String, String, bool, Instant)>>>,
+    pub url_cache: Arc<Mutex<HashMap<String, CachedSongUrl>>>,
     pub session_epoch: Arc<Mutex<u64>>,
     pub qr_poll_lock: Arc<tokio::sync::Mutex<()>>,
     pub api: reqwest::Client,

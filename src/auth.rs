@@ -46,6 +46,55 @@ pub struct QrPoll {
     pub account: Option<Account>,
 }
 
+/// Four-state session model. The UI must only show the QR login dialog for
+/// `LoggedOut`; a network failure with saved credentials is `Offline` and
+/// keeps the cached account/library visible.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionStatus {
+    Unknown,
+    LoggedOut,
+    Offline(Option<Account>),
+    LoggedIn(Account),
+}
+
+fn load_cached_account() -> Option<Account> {
+    let text = fs::read_to_string(crate::paths::account_cache_path()).ok()?;
+    let account: Account = serde_json::from_str(&text).ok()?;
+    (!account.user_id.is_empty()).then_some(account)
+}
+
+fn save_cached_account(account: &Account) {
+    if let Ok(text) = serde_json::to_string(account) {
+        let path = crate::paths::account_cache_path();
+        let temporary = path.with_extension(format!("json.tmp.{}", std::process::id()));
+        if fs::write(&temporary, &text).is_ok() {
+            if fs::rename(&temporary, &path).is_err() {
+                let _ = fs::remove_file(&temporary);
+            }
+        }
+    }
+}
+
+fn clear_cached_account() {
+    let _ = fs::remove_file(crate::paths::account_cache_path());
+}
+
+/// Pure classification used by `auth_status`; network errors never become a
+/// logout when saved credentials still exist.
+fn classify_restore_outcome(
+    has_saved_cookies: bool,
+    fetched: &Result<Option<Account>, String>,
+) -> SessionStatus {
+    if !has_saved_cookies {
+        return SessionStatus::LoggedOut;
+    }
+    match fetched {
+        Ok(Some(account)) => SessionStatus::LoggedIn(account.clone()),
+        Ok(None) => SessionStatus::LoggedOut,
+        Err(_) => SessionStatus::Offline(load_cached_account()),
+    }
+}
+
 fn auth_path() -> Result<PathBuf, String> {
     let path = crate::paths::auth_path();
     if let Some(dir) = path.parent() {
@@ -700,9 +749,28 @@ pub async fn maintain_session(state: &AppState) {
     if SESSION_EXPIRED.load(Ordering::Relaxed) {
         return;
     }
-    // Only maintain an active session. A null account means the UI is on the
-    // login screen; retrying refresh there would hammer a dead token.
+    // A launch that started offline keeps the saved cookies but may not know
+    // the account yet. Retry the account lookup instead of returning forever
+    // just because the in-memory account is empty.
     if state.account().is_none() {
+        let cookies = current_cookies(state);
+        if !has_auth_cookie(&cookies) {
+            return;
+        }
+        match fetch_account(state, &cookies).await {
+            Ok(Some(account)) => {
+                save_cached_account(&account);
+                state.set_session(Some(cookies), Some(account));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                crate::logger::log(
+                    "debug",
+                    "auth",
+                    &format!("offline restore retry failed: {error}"),
+                );
+            }
+        }
         return;
     }
     let Ok(_guard) = CHECK_LOCK.try_lock() else {
@@ -814,6 +882,7 @@ pub fn session_expired() -> bool {
 pub fn expire_session(state: &AppState) {
     SESSION_EXPIRED.store(true, Ordering::Relaxed);
     let _ = clear_cookies();
+    clear_cached_account();
     crate::libnetease::clear_cookies();
     let _ = fs::remove_file(refresh_marker_path());
     state.set_session(None, None);
@@ -934,6 +1003,7 @@ pub async fn qr_login_poll(state: &AppState, key: String) -> Result<QrPoll, Stri
             ),
         );
         state.set_session(Some(cookies), Some(account.clone()));
+        save_cached_account(&account);
         return Ok(QrPoll {
             code,
             message: "登录成功，正在同步你的音乐库".to_string(),
@@ -992,10 +1062,11 @@ pub async fn import_cookie(state: &AppState, cookie: String) -> Result<Account, 
         ),
     );
     state.set_session(Some(persisted), Some(account.clone()));
+    save_cached_account(&account);
     Ok(account)
 }
 
-pub async fn auth_status(state: &AppState) -> Result<Option<Account>, String> {
+pub async fn auth_status(state: &AppState) -> SessionStatus {
     if let Some(account) = state.account() {
         if state.cookie_header().is_some() {
             crate::logger::log(
@@ -1003,13 +1074,13 @@ pub async fn auth_status(state: &AppState) -> Result<Option<Account>, String> {
                 "auth",
                 &format!("restore cached user_id={}", account.user_id),
             );
-            return Ok(Some(account));
+            return SessionStatus::LoggedIn(account);
         }
     }
 
     let Some(cookies) = load_cookies() else {
         crate::logger::log("info", "auth", "restore none: no saved credentials");
-        return Ok(None);
+        return SessionStatus::LoggedOut;
     };
     crate::logger::log(
         "info",
@@ -1021,15 +1092,20 @@ pub async fn auth_status(state: &AppState) -> Result<Option<Account>, String> {
     // refresh below can use it.
     crate::libnetease::set_cookies(&cookies);
     let epoch = state.session_epoch();
-    let mut account = None;
+    let mut fetched: Result<Option<Account>, String> = Ok(None);
+    let mut saw_null = false;
     let mut last_error = None;
     for attempt in 0..2 {
         match fetch_account(&state, &cookies).await {
             Ok(Some(value)) => {
-                account = Some(value);
+                fetched = Ok(Some(value));
                 break;
             }
-            Ok(None) => break,
+            Ok(None) => {
+                saw_null = true;
+                fetched = Ok(None);
+                break;
+            }
             Err(error) => {
                 last_error = Some(error);
                 if attempt == 0 {
@@ -1038,11 +1114,10 @@ pub async fn auth_status(state: &AppState) -> Result<Option<Account>, String> {
             }
         }
     }
-    let Some(account) = account else {
-        if let Some(error) = last_error {
-            crate::logger::log("warn", "auth", &format!("restore error={error}"));
-            return Err(error);
-        }
+    if let Ok(Some(account)) = &fetched {
+        return finish_restore(state, cookies, account.clone(), epoch);
+    }
+    if saw_null {
         crate::logger::log(
             "warn",
             "auth",
@@ -1052,33 +1127,96 @@ pub async fn auth_status(state: &AppState) -> Result<Option<Account>, String> {
         // valid. Try one refresh before showing the login dialog.
         if has_auth_cookie(&cookies) {
             crate::logger::log("info", "auth", "restore null; attempting refresh");
-            if let SessionRefresh::Ok { .. } = refresh_session(state).await {
-                let refreshed = crate::libnetease::cookie_header();
-                if let Some(account) = fetch_account_with_retry(state, &refreshed).await {
-                    if state.session_epoch() == epoch {
-                        let _ = save_cookies(&refreshed);
-                        SESSION_EXPIRED.store(false, Ordering::Relaxed);
-                        REFRESH_PAUSED.store(false, Ordering::Relaxed);
+            match refresh_session(state).await {
+                SessionRefresh::Ok { .. } => {
+                    let refreshed = current_cookies(state);
+                    let refreshed = if refreshed.trim().is_empty() {
+                        cookies.clone()
+                    } else {
+                        refreshed
+                    };
+                    let mut account = None;
+                    let mut refresh_error = None;
+                    for attempt in 0..3 {
+                        match fetch_account(state, &refreshed).await {
+                            Ok(Some(value)) => {
+                                account = Some(value);
+                                break;
+                            }
+                            Ok(None) => break,
+                            Err(error) => {
+                                refresh_error = Some(error);
+                                if attempt < 2 {
+                                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(account) = account {
+                        return finish_restore(state, refreshed, account, epoch);
+                    }
+                    if let Some(error) = refresh_error {
                         crate::logger::log(
-                            "info",
+                            "warn",
                             "auth",
                             &format!(
-                                "restore recovered user_id={} {}",
-                                account.user_id,
-                                cookie_summary(&refreshed)
+                                "restore account check after refresh failed; keeping offline: {error}"
                             ),
                         );
-                        state.set_session(Some(refreshed), Some(account.clone()));
-                        return Ok(Some(account));
+                        return offline_status(state, refreshed);
                     }
+                    // The token endpoint says the session is healthy but the
+                    // account endpoint still returns null: this is a real
+                    // logout, not a transient network error.
+                    crate::logger::log(
+                        "warn",
+                        "auth",
+                        "restore still invalid after successful refresh",
+                    );
+                    expire_session(state);
+                    return SessionStatus::LoggedOut;
+                }
+                SessionRefresh::Unauthorized { .. } => {
+                    expire_session(state);
+                    return SessionStatus::LoggedOut;
+                }
+                SessionRefresh::Transient { .. }
+                | SessionRefresh::Failed { .. }
+                | SessionRefresh::Skipped => {
+                    // A transient network error or a rejected request shape is
+                    // not proof that the credentials are dead. Keep them and
+                    // show the offline state.
+                    return offline_status(state, cookies);
                 }
             }
         }
-        return Ok(None);
-    };
+        clear_cached_account();
+        return SessionStatus::LoggedOut;
+    }
+
+    let outcome = Err(last_error.unwrap_or_else(|| "读取账号信息失败".to_string()));
+    match classify_restore_outcome(true, &outcome) {
+        SessionStatus::Offline(account) => {
+            if let Some(account) = &account {
+                state.set_session(Some(cookies), Some(account.clone()));
+            } else {
+                state.set_cookies(Some(cookies));
+            }
+            SessionStatus::Offline(account)
+        }
+        other => other,
+    }
+}
+
+fn finish_restore(
+    state: &AppState,
+    cookies: String,
+    account: Account,
+    epoch: u64,
+) -> SessionStatus {
     if state.session_epoch() != epoch {
         crate::logger::log("info", "auth", "restore discarded: session changed");
-        return Ok(None);
+        return SessionStatus::Unknown;
     }
     SESSION_EXPIRED.store(false, Ordering::Relaxed);
     REFRESH_PAUSED.store(false, Ordering::Relaxed);
@@ -1086,13 +1224,12 @@ pub async fn auth_status(state: &AppState) -> Result<Option<Account>, String> {
     // stable sDeviceId (notably for sessions imported before that was fixed).
     let jar_cookies = crate::libnetease::cookie_header();
     let persisted = if jar_cookies.trim().is_empty() {
-        cookies.clone()
+        cookies
     } else {
         jar_cookies
     };
-    if persisted != cookies {
-        let _ = save_cookies(&persisted);
-    }
+    let _ = save_cookies(&persisted);
+    save_cached_account(&account);
     crate::logger::log(
         "info",
         "auth",
@@ -1103,13 +1240,37 @@ pub async fn auth_status(state: &AppState) -> Result<Option<Account>, String> {
         ),
     );
     state.set_session(Some(persisted), Some(account.clone()));
-    Ok(Some(account))
+    SessionStatus::LoggedIn(account)
+}
+
+fn offline_status(state: &AppState, cookies: String) -> SessionStatus {
+    let cached = load_cached_account();
+    if let Some(account) = &cached {
+        crate::logger::log(
+            "warn",
+            "auth",
+            &format!(
+                "restore network error; offline with cached user_id={}",
+                account.user_id
+            ),
+        );
+        state.set_session(Some(cookies), Some(account.clone()));
+    } else {
+        crate::logger::log(
+            "warn",
+            "auth",
+            "restore network error; keeping credentials for retry",
+        );
+        state.set_cookies(Some(cookies));
+    }
+    SessionStatus::Offline(cached)
 }
 
 pub async fn logout(state: &AppState) -> Result<(), String> {
     // Clear the in-memory session first so a failed file deletion can never
     // leave the app half-logged-in.
     let file_result = clear_cookies();
+    clear_cached_account();
     let _ = fs::remove_file(refresh_marker_path());
     crate::libnetease::clear_cookies();
     state.set_session(None, None);
@@ -1128,7 +1289,11 @@ pub fn persist_state_cookies(state: &AppState) {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_refresh, normalize_cookie_input, RefreshClass};
+    use super::{
+        classify_refresh, classify_restore_outcome, normalize_cookie_input, RefreshClass,
+        SessionStatus,
+    };
+    use crate::state::Account;
 
     #[test]
     fn accepts_music_u() {
@@ -1164,5 +1329,41 @@ mod tests {
         assert_eq!(classify_refresh(0, 520, None), RefreshClass::Transient);
         assert_eq!(classify_refresh(503, 503, None), RefreshClass::Transient);
         assert_eq!(classify_refresh(200, 400, None), RefreshClass::Failed);
+    }
+
+    fn account() -> Account {
+        Account {
+            user_id: "42".to_string(),
+            nickname: "tester".to_string(),
+            avatar_url: String::new(),
+        }
+    }
+
+    #[test]
+    fn logged_in_account_is_not_treated_as_logged_out() {
+        let status = classify_restore_outcome(true, &Ok(Some(account())));
+        assert!(matches!(status, SessionStatus::LoggedIn(account) if account.user_id == "42"));
+    }
+
+    #[test]
+    fn null_account_with_cookies_is_logged_out() {
+        assert_eq!(
+            classify_restore_outcome(true, &Ok::<_, String>(None)),
+            SessionStatus::LoggedOut
+        );
+    }
+
+    #[test]
+    fn network_error_with_saved_cookies_is_offline() {
+        let status = classify_restore_outcome(true, &Err("timeout".to_string()));
+        assert!(matches!(status, SessionStatus::Offline(_)));
+    }
+
+    #[test]
+    fn no_saved_cookies_is_logged_out_even_on_error() {
+        assert_eq!(
+            classify_restore_outcome(false, &Err("timeout".to_string())),
+            SessionStatus::LoggedOut
+        );
     }
 }

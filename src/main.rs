@@ -4,6 +4,7 @@ mod audio_buffer;
 mod auth;
 mod home_cache;
 mod libnetease;
+mod library_cache;
 mod logger;
 mod media;
 mod memory;
@@ -13,6 +14,7 @@ mod secure_store;
 mod state;
 
 use std::collections::hash_map::DefaultHasher;
+use std::collections::VecDeque;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
@@ -70,6 +72,11 @@ struct AudioSnapshot {
     loaded: bool,
     ended: bool,
     error: Option<String>,
+    /// A user seek failed. This is transient: it must not stop the current
+    /// track or be treated as end-of-file.
+    seek_error: Option<String>,
+    /// Why the decoder stopped when `ended` is set. `None` while playing.
+    end_reason: Option<audio_buffer::EndReason>,
     /// Generation of the `start_track` request this snapshot belongs to.
     /// `0` means no track is loaded / stopped.
     token: u64,
@@ -81,6 +88,10 @@ struct SavedPlayer {
     index: usize,
     #[serde(default)]
     position: f32,
+    #[serde(default)]
+    actual_quality: String,
+    #[serde(default)]
+    requested_quality: String,
 }
 
 enum AudioCmd {
@@ -335,6 +346,9 @@ struct SourceLoad {
     position: f32,
     /// Duration reported by the decoder, when the container knows it.
     duration: Option<f32>,
+    /// Set by the prefetch source when decoding stops, so the control thread
+    /// can distinguish natural EOF from a truncated/corrupt file.
+    end_state: Arc<Mutex<Option<audio_buffer::EndReason>>>,
 }
 
 /// Decode `path` into `sink`, seeking to `resume_at` when the decoded stream is
@@ -356,14 +370,18 @@ fn load_into_sink(
     // different song. Clamp against the real decoded duration.
     let duration = rodio::Source::total_duration(&decoder).map(|value| value.as_secs_f32());
     // With an unknown decoded length, do not seek: the stream may be a short
-    // preview and would auto-next.
-    let margin = if allow_near_end { 0.25 } else { 3.0 };
-    let resume_from =
-        if resume_at > 0.5 && duration.is_some_and(|duration| resume_at + margin < duration) {
-            resume_at
-        } else {
-            0.0
-        };
+    // preview and would auto-next. An explicit user seek near the end is
+    // allowed to land in the last seconds, but is clamped inside the file
+    // instead of being reset to zero.
+    let resume_from = if resume_at > 0.5 {
+        match duration {
+            Some(duration) if allow_near_end => resume_at.min((duration - 0.05).max(0.0)),
+            Some(duration) if resume_at + 3.0 < duration => resume_at,
+            _ => 0.0,
+        }
+    } else {
+        0.0
+    };
     if resume_at > 0.5 && resume_from == 0.0 {
         logger::log(
             "info",
@@ -378,9 +396,9 @@ fn load_into_sink(
     // Avoid decoding a full second at 0.0s when we are about to resume at a
     // later position.
     let prefill = if want_resume { 0.1 } else { 1.0 };
-    sink.append(audio_buffer::PrefetchSource::new_with_prefill(
-        decoder, prefill,
-    ));
+    let source = audio_buffer::PrefetchSource::new_with_prefill(decoder, prefill);
+    let end_state = source.end_state();
+    sink.append(source);
     // Keep the callback from consuming 0.0s samples before the seek applies.
     sink.pause();
     let position = if want_resume {
@@ -394,7 +412,11 @@ fn load_into_sink(
     } else {
         0.0
     };
-    Ok(SourceLoad { position, duration })
+    Ok(SourceLoad {
+        position,
+        duration,
+        end_state,
+    })
 }
 
 fn spawn_audio() -> AudioHandle {
@@ -443,6 +465,10 @@ fn spawn_audio() -> AudioHandle {
         // one file per track transition on Windows.
         let mut pending_delete: Vec<PathBuf> = Vec::new();
         let mut pending_seek: Option<(u64, f32)> = None;
+        // Commands drained while coalescing seek storms are replayed here so
+        // PlayPause/Stop keep their order.
+        let mut deferred: VecDeque<AudioCmd> = VecDeque::new();
+        let mut current_end_state: Option<Arc<Mutex<Option<audio_buffer::EndReason>>>> = None;
         // Baseline for detecting audio dropouts: wall-clock time and sink
         // position. A 0.2 s underrun shows up as the position advancing less
         // than the elapsed wall time.
@@ -452,7 +478,11 @@ fn spawn_audio() -> AudioHandle {
         #[cfg(windows)]
         let mut next_output_check = Instant::now();
         loop {
-            match rx.recv_timeout(Duration::from_millis(120)) {
+            let command = deferred
+                .pop_front()
+                .map(Ok)
+                .unwrap_or_else(|| rx.recv_timeout(Duration::from_millis(120)));
+            match command {
                 Ok(AudioCmd::Load {
                     path,
                     mut resume_at,
@@ -468,15 +498,18 @@ fn spawn_audio() -> AudioHandle {
                     loaded = false;
                     decoded_duration = None;
                     probe = None;
+                    current_end_state = None;
                     if let Some(old) = current_path.take() {
                         pending_delete.push(old);
                     }
+                    let mut allow_near_end = false;
                     if let Some((pending_token, value)) = pending_seek.take() {
                         if pending_token == token {
                             resume_at = value;
+                            allow_near_end = true;
                         }
                     }
-                    match load_into_sink(&sink, &path, resume_at, false) {
+                    match load_into_sink(&sink, &path, resume_at, allow_near_end) {
                         Ok(source) => {
                             if autoplay {
                                 sink.play();
@@ -486,6 +519,7 @@ fn spawn_audio() -> AudioHandle {
                             loaded = true;
                             current_token = token;
                             decoded_duration = source.duration;
+                            current_end_state = Some(source.end_state);
                             current_path = Some(path);
                             if let Ok(mut state) = snap.lock() {
                                 state.position = source.position;
@@ -494,6 +528,8 @@ fn spawn_audio() -> AudioHandle {
                                 state.playing = autoplay;
                                 state.ended = false;
                                 state.error = None;
+                                state.seek_error = None;
+                                state.end_reason = None;
                                 state.token = token;
                             }
                         }
@@ -505,6 +541,8 @@ fn spawn_audio() -> AudioHandle {
                                 state.ended = false;
                                 state.playing = false;
                                 state.loaded = false;
+                                state.seek_error = None;
+                                state.end_reason = None;
                                 state.token = token;
                             }
                             current_token = token;
@@ -533,9 +571,50 @@ fn spawn_audio() -> AudioHandle {
                     if token == current_token && loaded {
                         let ceiling = decoded_duration
                             .map(|duration| (duration - 0.25).max(0.0))
-                            .unwrap_or(f32::MAX);
-                        let target = value.clamp(0.0, ceiling);
-                        if let Err(error) = sink.try_seek(Duration::from_secs_f32(target)) {
+                            .unwrap_or(86_400.0);
+                        let mut target = value.clamp(0.0, ceiling);
+                        // A drag or repeated click can queue several seeks
+                        // while the control thread is busy. Keep only the
+                        // newest one for this track; non-seek commands are
+                        // replayed in order.
+                        loop {
+                            match rx.try_recv() {
+                                Ok(AudioCmd::Seek {
+                                    value: next,
+                                    token: next_token,
+                                }) => {
+                                    if next_token == current_token {
+                                        if next.is_finite() {
+                                            target = next.clamp(0.0, ceiling);
+                                        }
+                                    } else {
+                                        if next_token >= last_token {
+                                            deferred.push_back(AudioCmd::Seek {
+                                                value: next,
+                                                token: next_token,
+                                            });
+                                        }
+                                        break;
+                                    }
+                                }
+                                Ok(other) => {
+                                    deferred.push_back(other);
+                                    break;
+                                }
+                                Err(mpsc::TryRecvError::Empty) => break,
+                                Err(mpsc::TryRecvError::Disconnected) => break,
+                            }
+                        }
+                        let result = sink.try_seek(Duration::from_secs_f32(target));
+                        if let Ok(mut state) = snap.lock() {
+                            if let Err(error) = &result {
+                                state.seek_error =
+                                    Some(format!("定位失败，当前位置保持不变（{error:?}）"));
+                            } else {
+                                state.seek_error = None;
+                            }
+                        }
+                        if let Err(error) = result {
                             logger::log("warn", "audio", &format!("seek failed: {error:?}"));
                         }
                         pending_seek = None;
@@ -556,6 +635,7 @@ fn spawn_audio() -> AudioHandle {
                     current_token = 0;
                     decoded_duration = None;
                     pending_seek = None;
+                    current_end_state = None;
                     probe = None;
                     if let Some(path) = current_path.take() {
                         pending_delete.push(path);
@@ -567,6 +647,8 @@ fn spawn_audio() -> AudioHandle {
                         state.loaded = false;
                         state.ended = false;
                         state.error = None;
+                        state.seek_error = None;
+                        state.end_reason = None;
                         state.token = 0;
                     }
                 }
@@ -612,11 +694,14 @@ fn spawn_audio() -> AudioHandle {
                                                 new_sink.pause();
                                             }
                                             decoded_duration = source.duration;
+                                            current_end_state = Some(source.end_state);
                                             if let Ok(mut state) = snap.lock() {
                                                 state.position = source.position;
                                                 state.duration = source.duration.unwrap_or(0.0);
                                                 state.playing = was_playing;
                                                 state.error = None;
+                                                state.seek_error = None;
+                                                state.end_reason = None;
                                             }
                                         }
                                         Err(error) => {
@@ -695,7 +780,27 @@ fn spawn_audio() -> AudioHandle {
                 state.duration = decoded_duration.unwrap_or(0.0);
                 state.token = current_token;
                 if ended {
-                    state.ended = true;
+                    let reason = current_end_state
+                        .as_ref()
+                        .and_then(|slot| slot.lock().ok().and_then(|reason| *reason))
+                        .unwrap_or(audio_buffer::EndReason::Eof);
+                    // A trial is intentionally short; the UI handles its end
+                    // separately. Any other early EOF is a decode/truncation
+                    // failure and must not auto-advance.
+                    let natural = CURRENT_TRIAL.load(Ordering::Relaxed)
+                        || (reason == audio_buffer::EndReason::Eof
+                            && audio_buffer::natural_end(position, decoded_duration));
+                    if natural {
+                        state.ended = true;
+                        state.end_reason = Some(audio_buffer::EndReason::Eof);
+                    } else {
+                        state.ended = false;
+                        state.loaded = false;
+                        state.playing = false;
+                        state.end_reason = Some(audio_buffer::EndReason::DecodeFailed);
+                        state.error =
+                            Some("音频数据不完整或解码失败，已停止自动切换下一首".to_string());
+                    }
                 }
             }
             pending_delete.retain(|path| match fs::remove_file(path) {
@@ -1172,6 +1277,7 @@ fn cover_buffer(path: &std::path::Path) -> Option<SharedPixelBuffer<Rgba8Pixel>>
 
 static STATUS_GENERATION: AtomicU64 = AtomicU64::new(0);
 static HOME_GENERATION: AtomicU64 = AtomicU64::new(0);
+static LIBRARY_GENERATION: AtomicU64 = AtomicU64::new(0);
 static WINDOW_RESTORED: AtomicBool = AtomicBool::new(false);
 static WINDOW_MINIMIZED: AtomicBool = AtomicBool::new(false);
 static WINDOW_BACKGROUNDED: AtomicBool = AtomicBool::new(false);
@@ -1181,6 +1287,20 @@ static MEDIA_PLAYING: AtomicBool = AtomicBool::new(false);
 /// True while the currently resolved track was served as a 30s trial. The
 /// player must not silently auto-advance at the trial boundary.
 static CURRENT_TRIAL: AtomicBool = AtomicBool::new(false);
+
+/// Last quality request/result, persisted with the saved player so a restart
+/// can show the level that was actually granted instead of the settings tier.
+#[derive(Clone, Default)]
+struct PlayerQuality {
+    actual: String,
+    requested: String,
+}
+
+static CURRENT_QUALITY: OnceLock<Arc<Mutex<PlayerQuality>>> = OnceLock::new();
+
+fn current_quality_slot() -> &'static Arc<Mutex<PlayerQuality>> {
+    CURRENT_QUALITY.get_or_init(|| Arc::new(Mutex::new(PlayerQuality::default())))
+}
 
 fn set_media_playing(playing: bool) {
     if MEDIA_PLAYING.swap(playing, Ordering::Relaxed) != playing {
@@ -1210,6 +1330,51 @@ fn current_position(
             }
         })
         .unwrap_or(0.0)
+}
+
+type SeekPreviewSlot = Arc<Mutex<Option<(f32, Instant)>>>;
+
+fn preview_seek(slot: &SeekPreviewSlot, value: f32) {
+    if !value.is_finite() {
+        return;
+    }
+    if let Ok(mut preview) = slot.lock() {
+        // While the pointer is held down the poll timer also checks
+        // `ui.seeking`; the short deadline handles a cancelled drag.
+        *preview = Some((value.max(0.0), Instant::now() + Duration::from_millis(300)));
+    }
+}
+
+/// Send one seek after a drag/click. `player.resume_position` is kept for a
+/// track that is still downloading so the Load applies it once.
+fn commit_seek(
+    audio: &AudioHandle,
+    player: &Arc<Mutex<Player>>,
+    generation: &Arc<AtomicU64>,
+    slot: &SeekPreviewSlot,
+    value: f32,
+) {
+    if !value.is_finite() {
+        return;
+    }
+    let value = value.max(0.0);
+    let token = generation.load(Ordering::Relaxed);
+    let loaded = audio
+        .snapshot
+        .lock()
+        .map(|snapshot| snapshot.loaded && snapshot.token == token)
+        .unwrap_or(false);
+    if !loaded {
+        if let Ok(mut player) = player.lock() {
+            player.resume_position = value;
+        }
+    }
+    let _ = audio.tx.send(AudioCmd::Seek { value, token });
+    if let Ok(mut preview) = slot.lock() {
+        // Keep the preview target visible until the next snapshot confirms it
+        // (or the timeout expires), so the progress bar does not jump back.
+        *preview = Some((value, Instant::now() + Duration::from_millis(900)));
+    }
 }
 
 fn save_before_exit(player: &Arc<Mutex<Player>>, audio: &AudioHandle, generation: &Arc<AtomicU64>) {
@@ -1304,6 +1469,17 @@ fn handle_trial_end(ui: &AppWindow, audio: &AudioHandle) {
         "试听结束；播放完整版需要 VIP 或购买该曲".to_string(),
         Duration::from_millis(4200),
     );
+}
+
+/// Defensive UI-side check before auto-advancing: a normal ended state must be
+/// at (or within two seconds of) the decoded duration.
+fn ended_is_natural(snapshot: &AudioSnapshot) -> bool {
+    let duration = if snapshot.duration > 0.5 {
+        Some(snapshot.duration)
+    } else {
+        None
+    };
+    audio_buffer::natural_end(snapshot.position, duration)
 }
 
 fn switch_page(ui: &AppWindow, page: &str) {
@@ -1407,7 +1583,7 @@ fn quality_label(value: &str) -> &'static str {
         "exhigh" => "极高",
         "lossless" => "无损",
         "hires" => "Hi-Res",
-        _ => "极高",
+        _ => "未知",
     }
 }
 
@@ -1793,10 +1969,16 @@ fn save_player(player: &Arc<Mutex<Player>>, position: f32) {
         }
         Err(_) => return,
     };
+    let quality = current_quality_slot()
+        .lock()
+        .map(|quality| quality.clone())
+        .unwrap_or_default();
     if let Ok(text) = serde_json::to_string(&SavedPlayer {
         queue,
         index,
         position,
+        actual_quality: quality.actual,
+        requested_quality: quality.requested,
     }) {
         let _ = write_atomic(
             &paths::data_dir().join("last-playback.json"),
@@ -2069,6 +2251,12 @@ fn start_track(
     } else {
         selected_quality.clone()
     };
+    let stored_requested_quality = selected_quality.clone();
+    if let Ok(mut quality) = current_quality_slot().lock() {
+        quality.actual.clear();
+        quality.requested = stored_requested_quality.clone();
+    }
+    let requested_quality_for_resolve = requested_quality.clone();
     let quality_text = if selected_quality == "auto" {
         "自动".to_string()
     } else {
@@ -2133,8 +2321,10 @@ fn start_track(
         let lyrics = lyrics.clone();
         let generation = generation.clone();
         let track_id = lyric_track_id;
+        let lyric_title = track.name.clone();
+        let lyric_artist = track.artist.clone();
         runtime.spawn(async move {
-            let result = netease::lyric(&state, track_id.clone()).await;
+            let result = netease::lyric(&state, track_id.clone(), lyric_title, lyric_artist).await;
             if generation.load(Ordering::Relaxed) != request {
                 return;
             }
@@ -2241,7 +2431,7 @@ fn start_track(
             let resolved = match netease::resolve_song_url(
                 &state,
                 &audio_track_id,
-                Some(requested_quality.as_str()),
+                Some(requested_quality_for_resolve.as_str()),
             )
             .await
             {
@@ -2252,18 +2442,21 @@ fn start_track(
                 }
             };
             let quality_track_id = audio_track_id.clone();
-            // The badge shows what is actually being streamed. The track's
-            // maximum available quality (Hi-Res/SQ/HQ) is metadata, not the
-            // current stream, so it is not appended here.
+            // The badge shows what is actually being streamed. The server's
+            // `level` may be lower than the requested tier.
             let actual_quality = if resolved.trial {
-                format!("{} · 试听", quality_label(&resolved.level))
+                format!("{} · 试听", quality_label(&resolved.actual_level))
             } else {
-                quality_label(&resolved.level).to_string()
+                quality_label(&resolved.actual_level).to_string()
             };
             // A newer play request may have superseded this one (e.g. rapid
             // quality switches); do not let the old badge win.
             if generation.load(Ordering::Relaxed) != request {
                 return;
+            }
+            if let Ok(mut quality) = current_quality_slot().lock() {
+                quality.actual = resolved.actual_level.clone();
+                quality.requested = stored_requested_quality.clone();
             }
             CURRENT_TRIAL.store(resolved.trial, Ordering::Relaxed);
             update_ui(&ui, move |ui| {
@@ -2409,6 +2602,89 @@ fn play_relative(
     );
 }
 
+#[derive(Clone, Default)]
+struct HomeParts {
+    feature: Option<netease::PlaylistDto>,
+    shelf: Vec<netease::PlaylistDto>,
+    recommend_all: Vec<netease::PlaylistDto>,
+}
+
+fn home_parts(home: &netease::HomeFeed) -> HomeParts {
+    // The right hero card comes from the official daily resource only.
+    // Never fall back to an arbitrary search result named "私人雷达".
+    let feature = home.feature.clone();
+    let mut recommend_all = home.recommended.clone();
+    if let Some(feature) = &feature {
+        let feature_name = feature.name.trim().to_string();
+        recommend_all
+            .retain(|playlist| playlist.id != feature.id && playlist.name.trim() != feature_name);
+    }
+    recommend_all.retain(|playlist| playlist.name.trim() != "私人雷达");
+    let shelf = recommend_all.iter().take(10).cloned().collect();
+    HomeParts {
+        feature,
+        shelf,
+        recommend_all,
+    }
+}
+
+/// Render the home feed models. Shared by the first-frame cache snapshot and
+/// the refreshed result; status text/cover requests are handled by callers.
+fn render_home_models(ui: &Weak<AppWindow>, home: &netease::HomeFeed) {
+    let parts = home_parts(home);
+    let recent_items = track_items_for_ui(&home.recent);
+    let daily_items = track_items_for_ui(&home.daily);
+    let new_items = track_items_for_ui(&home.new_songs);
+    let shelf_items = playlist_items_for_ui(&parts.shelf);
+    let recommend_items = playlist_items_for_ui(&parts.recommend_all);
+    let daily_first = home.daily.first().cloned();
+    let daily_count = home.daily.len();
+    let feature = parts.feature;
+    update_ui(ui, move |ui| {
+        ui.set_recent_tracks(ModelRc::from(Rc::new(VecModel::from(recent_items))));
+        ui.set_daily_tracks(ModelRc::from(Rc::new(VecModel::from(daily_items))));
+        ui.set_new_tracks(ModelRc::from(Rc::new(VecModel::from(new_items))));
+        ui.set_playlists(ModelRc::from(Rc::new(VecModel::from(shelf_items))));
+        ui.set_recommend_all(ModelRc::from(Rc::new(VecModel::from(recommend_items))));
+
+        let daily_tint = daily_first
+            .as_ref()
+            .map(|track| color_for(&track.id))
+            .unwrap_or_else(|| Color::from_rgb_u8(201, 32, 39));
+        ui.set_daily_feature(PlaylistItem {
+            id: "daily".into(),
+            title: "每日推荐".into(),
+            meta: if daily_count > 0 {
+                format!("每天 6:00 更新 · {daily_count} 首").into()
+            } else {
+                "登录后同步每日推荐".into()
+            },
+            cover: Image::default(),
+            tint: daily_tint,
+            pinned: false,
+        });
+        if let Some(playlist) = &feature {
+            ui.set_feature_playlist(PlaylistItem {
+                id: playlist.id.clone().into(),
+                title: playlist.name.clone().into(),
+                meta: format!("{} · {} 首", playlist.creator, playlist.track_count).into(),
+                cover: Image::default(),
+                tint: color_for(&playlist.id),
+                pinned: false,
+            });
+        } else {
+            ui.set_feature_playlist(PlaylistItem {
+                id: "".into(),
+                title: "发现音乐".into(),
+                meta: "登录后获取推荐歌单".into(),
+                cover: Image::default(),
+                tint: Color::from_rgb_u8(60, 40, 80),
+                pinned: false,
+            });
+        }
+    });
+}
+
 fn load_home(
     runtime: &Arc<tokio::runtime::Runtime>,
     state: Arc<AppState>,
@@ -2423,99 +2699,103 @@ fn load_home(
             .map(|account| account.user_id)
             .unwrap_or_default();
         let logged_in = !account_id.is_empty();
-        let cached = home_cache::load();
-        let cached_today = cached
-            .as_ref()
-            .filter(|cache| cache.matches(&account_id))
-            .cloned();
-        let cached_hit = cached_today.is_some();
-
-        let mut home = if let Some(cache) = cached_today {
+        let cached = home_cache::load().filter(|cache| cache.matches(&account_id));
+        if let Some(cache) = &cached {
             crate::logger::log(
                 "info",
                 "home",
                 &format!(
-                    "cache hit date={} recommended={}",
+                    "cache snapshot date={} recommended={}",
                     cache.date,
                     cache.recommended.len()
                 ),
             );
-            cache.to_home_feed()
-        } else {
-            match netease::home_feed(&state).await {
-                Ok(home) => {
-                    if state.session_epoch() != epoch
-                        || HOME_GENERATION.load(Ordering::Relaxed) != generation
-                    {
-                        return;
-                    }
-                    let complete = !home.recommended.is_empty()
-                        && (!logged_in || (home.feature.is_some() && !home.daily.is_empty()));
-                    if complete {
-                        home_cache::save(&home_cache::CachedHome::from_home(&account_id, &home));
-                    } else {
-                        crate::logger::log(
-                            "info",
-                            "home",
-                            "home feed incomplete, not caching for today",
-                        );
-                    }
-                    home
-                }
-                Err(error) => {
-                    // An older cache is still better than an empty home page.
-                    if let Some(cache) = cached
-                        .as_ref()
-                        .filter(|cache| cache.account_id == account_id)
-                    {
-                        crate::logger::log(
-                            "warn",
-                            "home",
-                            &format!("refresh failed, using cache date={}: {error}", cache.date),
-                        );
-                        let mut fallback = cache.to_home_feed();
-                        fallback.error = Some(format!("使用缓存：{error}"));
-                        fallback
-                    } else {
-                        if state.session_epoch() == epoch
-                            && HOME_GENERATION.load(Ordering::Relaxed) == generation
-                        {
-                            update_ui(&ui, move |ui| ui.set_status_text(error.into()));
-                        }
-                        return;
-                    }
-                }
-            }
-        };
-        // A cached home page has no remote recent history; refresh it so the
-        // shelf stays in sync with playback on other devices.
-        let mut remote_recent = Vec::new();
-        if cached_hit && logged_in {
-            match netease::recent_played(&state).await {
-                Ok(list) => remote_recent = list,
-                Err(error) => crate::logger::log(
-                    "debug",
-                    "home",
-                    &format!("cached home recent refresh failed: {error}"),
-                ),
-            }
         }
-        if state.session_epoch() != epoch || HOME_GENERATION.load(Ordering::Relaxed) != generation {
-            return;
-        }
-
         let local = local_recent()
             .lock()
             .map(|list| list.clone())
             .unwrap_or_default();
-        home.recent = merge_recent(
-            &local,
-            if cached_hit {
-                &remote_recent
-            } else {
-                &home.recent
-            },
-        );
+        let in_memory_home = {
+            let catalog = catalog.lock().ok();
+            catalog.and_then(|catalog| {
+                if catalog.recommended.is_empty()
+                    && catalog.daily.is_empty()
+                    && catalog.new_songs.is_empty()
+                {
+                    None
+                } else {
+                    Some(netease::HomeFeed {
+                        recommended: catalog.playlists.clone(),
+                        feature: None,
+                        new_songs: catalog.new_songs.clone(),
+                        daily: catalog.daily.clone(),
+                        recent: catalog.recent.clone(),
+                        error: None,
+                    })
+                }
+            })
+        };
+        let previous_home = cached
+            .as_ref()
+            .map(|cache| cache.to_home_feed())
+            .or(in_memory_home);
+        if let Some(cache) = &cached {
+            let mut snapshot = cache.to_home_feed();
+            snapshot.recent = merge_recent(&local, &snapshot.recent);
+            render_home_models(&ui, &snapshot);
+        }
+
+        let fresh = match netease::home_feed(&state).await {
+            Ok(home) => home,
+            Err(error) => {
+                if state.session_epoch() != epoch
+                    || HOME_GENERATION.load(Ordering::Relaxed) != generation
+                {
+                    return;
+                }
+                if let Some(cache) = &cached {
+                    crate::logger::log(
+                        "warn",
+                        "home",
+                        &format!("refresh failed, using cache date={}: {error}", cache.date),
+                    );
+                    let mut fallback = cache.to_home_feed();
+                    fallback.recent = merge_recent(&local, &fallback.recent);
+                    fallback.error = Some(format!("使用缓存：{error}"));
+                    let message = fallback.error.clone().unwrap_or_default();
+                    render_home_models(&ui, &fallback);
+                    update_ui(&ui, move |ui| ui.set_status_text(message.into()));
+                } else if let Some(previous) = &previous_home {
+                    let mut fallback = previous.clone();
+                    fallback.recent = merge_recent(&local, &fallback.recent);
+                    fallback.error = Some(format!("刷新失败，保留上次内容：{error}"));
+                    let message = fallback.error.clone().unwrap_or_default();
+                    render_home_models(&ui, &fallback);
+                    update_ui(&ui, move |ui| ui.set_status_text(message.into()));
+                } else {
+                    update_ui(&ui, move |ui| ui.set_status_text(error.into()));
+                }
+                return;
+            }
+        };
+        if state.session_epoch() != epoch || HOME_GENERATION.load(Ordering::Relaxed) != generation {
+            return;
+        }
+        let mut home = if let Some(previous) = &previous_home {
+            home_cache::merge_home(previous, fresh)
+        } else {
+            fresh
+        };
+        if home_cache::is_cacheable(&home, logged_in) {
+            home_cache::save(&home_cache::CachedHome::from_home(&account_id, &home));
+        } else {
+            crate::logger::log(
+                "info",
+                "home",
+                "home feed incomplete, not caching for today",
+            );
+        }
+        home.recent = merge_recent(&local, &home.recent);
         let home_error = home.error.clone();
         if let Ok(mut catalog) = catalog.lock() {
             catalog.recent = home.recent.clone();
@@ -2523,79 +2803,8 @@ fn load_home(
             catalog.new_songs = home.new_songs.clone();
             catalog.playlists = home.recommended.clone();
         }
-        let recent_covers = home.recent.clone();
-        let daily_covers = home.daily.clone();
-        let new_covers = home.new_songs.clone();
-        // The right hero card comes from the official daily resource only.
-        // Never fall back to an arbitrary search result named "私人雷达".
-        let feature_dto = home.feature.clone();
-        let mut recommend_all = home.recommended.clone();
-        if let Some(feature) = &feature_dto {
-            let feature_name = feature.name.trim().to_string();
-            recommend_all.retain(|playlist| {
-                playlist.id != feature.id && playlist.name.trim() != feature_name
-            });
-        }
-        recommend_all.retain(|playlist| playlist.name.trim() != "私人雷达");
-        let shelf: Vec<_> = recommend_all.iter().take(10).cloned().collect();
-        let shelf_for_ui = shelf.clone();
-        let recommend_all_for_ui = recommend_all.clone();
-        let daily_first = home.daily.first().cloned();
-        let daily_first_cover = daily_first.clone();
-        let feature_cover = feature_dto.clone();
-        let daily_count = home.daily.len();
+        render_home_models(&ui, &home);
         update_ui(&ui, move |ui| {
-            ui.set_recent_tracks(ModelRc::from(Rc::new(VecModel::from(track_items_for_ui(
-                &home.recent,
-            )))));
-            ui.set_daily_tracks(ModelRc::from(Rc::new(VecModel::from(track_items_for_ui(
-                &home.daily,
-            )))));
-            ui.set_new_tracks(ModelRc::from(Rc::new(VecModel::from(track_items_for_ui(
-                &home.new_songs,
-            )))));
-            ui.set_playlists(ModelRc::from(Rc::new(VecModel::from(
-                playlist_items_for_ui(&shelf_for_ui),
-            ))));
-            ui.set_recommend_all(ModelRc::from(Rc::new(VecModel::from(
-                playlist_items_for_ui(&recommend_all_for_ui),
-            ))));
-
-            let daily_tint = daily_first
-                .as_ref()
-                .map(|track| color_for(&track.id))
-                .unwrap_or_else(|| Color::from_rgb_u8(201, 32, 39));
-            ui.set_daily_feature(PlaylistItem {
-                id: "daily".into(),
-                title: "每日推荐".into(),
-                meta: if daily_count > 0 {
-                    format!("每天 6:00 更新 · {daily_count} 首").into()
-                } else {
-                    "登录后同步每日推荐".into()
-                },
-                cover: Image::default(),
-                tint: daily_tint,
-                pinned: false,
-            });
-            if let Some(playlist) = &feature_dto {
-                ui.set_feature_playlist(PlaylistItem {
-                    id: playlist.id.clone().into(),
-                    title: playlist.name.clone().into(),
-                    meta: format!("{} · {} 首", playlist.creator, playlist.track_count).into(),
-                    cover: Image::default(),
-                    tint: color_for(&playlist.id),
-                    pinned: false,
-                });
-            } else {
-                ui.set_feature_playlist(PlaylistItem {
-                    id: "".into(),
-                    title: "发现音乐".into(),
-                    meta: "登录后获取推荐歌单".into(),
-                    cover: Image::default(),
-                    tint: Color::from_rgb_u8(60, 40, 80),
-                    pinned: false,
-                });
-            }
             if let Some(error) = home_error {
                 ui.set_status_text(error.into());
             } else if !ui.get_login_open() {
@@ -2603,6 +2812,12 @@ fn load_home(
             }
         });
 
+        let parts = home_parts(&home);
+        let recent_covers = home.recent.clone();
+        let daily_covers = home.daily.clone();
+        let new_covers = home.new_songs.clone();
+        let daily_first_cover = home.daily.first().cloned();
+        let feature_cover = parts.feature.clone();
         if let Some(track) = daily_first_cover {
             let endpoint = cover_url(&track.cover_url, 500);
             if !endpoint.is_empty() {
@@ -2682,14 +2897,14 @@ fn load_home(
             state.clone(),
             ui.clone(),
             PlaylistTarget::Home,
-            shelf,
+            parts.shelf,
             10,
         ));
         tokio::spawn(load_playlist_covers(
             state.clone(),
             ui.clone(),
             PlaylistTarget::RecommendAll,
-            recommend_all,
+            parts.recommend_all,
             30,
         ));
     });
@@ -2701,37 +2916,108 @@ fn load_library(
     ui: Weak<AppWindow>,
     catalog: Arc<Mutex<Catalog>>,
 ) {
+    let generation = LIBRARY_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
     runtime.spawn(async move {
         let epoch = state.session_epoch();
+        let account_id = state
+            .account()
+            .map(|account| account.user_id)
+            .unwrap_or_default();
+        let local = local_recent()
+            .lock()
+            .map(|list| list.clone())
+            .unwrap_or_default();
+        let cached = library_cache::load().filter(|cache| cache.matches(&account_id));
+        if let Some(cache) = &cached {
+            if let Ok(mut set) = liked_ids().lock() {
+                if set.is_empty() {
+                    *set = cache.liked_ids.iter().cloned().collect();
+                }
+            }
+            let cached_recent = merge_recent(&local, &cache.recent);
+            let ordered = ordered_library_playlists(&cache.playlists);
+            let common_count = playlist_common_count(&ordered);
+            if let Ok(mut catalog) = catalog.lock() {
+                catalog.library_playlists = ordered.clone();
+                catalog.library_recent = cached_recent.clone();
+            }
+            update_ui(&ui, move |ui| {
+                let expanded = ui.get_library_playlists_expanded();
+                ui.set_library_playlists(ModelRc::from(Rc::new(VecModel::from(
+                    library_visible_playlists(&ordered, expanded),
+                ))));
+                ui.set_library_common_count(common_count);
+                ui.set_library_playlists_total(ordered.len() as i32);
+                ui.set_library_tracks(ModelRc::from(Rc::new(VecModel::from(track_items_for_ui(
+                    &cached_recent,
+                )))));
+            });
+        }
+
+        // Keep the current model as the fallback for section failures even
+        // when there is no disk snapshot yet.
+        let in_memory = {
+            let catalog = catalog.lock().ok();
+            catalog.and_then(|catalog| {
+                if catalog.library_playlists.is_empty() && catalog.library_recent.is_empty() {
+                    None
+                } else {
+                    let ids = liked_ids()
+                        .lock()
+                        .map(|set| set.iter().cloned().collect())
+                        .unwrap_or_default();
+                    Some(library_cache::CachedLibrary::from_parts(
+                        account_id.clone(),
+                        catalog.library_playlists.clone(),
+                        catalog.library_recent.clone(),
+                        None,
+                        ids,
+                    ))
+                }
+            })
+        };
+        let previous = cached.clone().or(in_memory);
+
         match netease::library_data(&state).await {
-            Ok(mut library) => {
-                if state.session_epoch() != epoch {
+            Ok(data) => {
+                if state.session_epoch() != epoch
+                    || LIBRARY_GENERATION.load(Ordering::Relaxed) != generation
+                {
                     return;
                 }
-                let local = local_recent()
-                    .lock()
-                    .map(|list| list.clone())
-                    .unwrap_or_default();
-                library.recent = merge_recent(&local, &library.recent);
-                let library_error = library.error.clone();
-                let ordered_playlists = ordered_library_playlists(&library.playlists);
+                let Some(merged) = library_cache::merge(previous.as_ref(), &data, &account_id)
+                else {
+                    return;
+                };
+                library_cache::save(&merged);
+                let ordered_playlists = ordered_library_playlists(&merged.playlists);
                 let common_count = playlist_common_count(&ordered_playlists);
+                let recent_tracks = merge_recent(&local, &merged.recent);
+                let library_error = data.error.clone();
                 if let Ok(mut catalog) = catalog.lock() {
                     catalog.library_playlists = ordered_playlists.clone();
-                    catalog.library_recent = library.recent.clone();
+                    catalog.library_recent = recent_tracks.clone();
                 }
                 let likes_pending = like_inflight()
                     .lock()
                     .map(|set| !set.is_empty())
                     .unwrap_or(false);
                 if !likes_pending {
-                    if let Some(liked) = &library.liked {
+                    let should_restore = if data.liked_ok {
+                        true
+                    } else {
+                        liked_ids()
+                            .lock()
+                            .map(|set| set.is_empty())
+                            .unwrap_or(false)
+                    };
+                    if should_restore {
                         if let Ok(mut set) = liked_ids().lock() {
-                            *set = liked.tracks.iter().map(|track| track.id.clone()).collect();
+                            *set = merged.liked_ids.iter().cloned().collect();
                         }
                     }
                 }
-                let recent_covers = library.recent.clone();
+                let recent_covers = recent_tracks.clone();
                 let all_playlists = ordered_playlists.clone();
                 update_ui(&ui, move |ui| {
                     let expanded = ui.get_library_playlists_expanded();
@@ -2741,7 +3027,7 @@ fn load_library(
                     ui.set_library_common_count(common_count);
                     ui.set_library_playlists_total(ordered_playlists.len() as i32);
                     ui.set_library_tracks(ModelRc::from(Rc::new(VecModel::from(
-                        track_items_for_ui(&library.recent),
+                        track_items_for_ui(&recent_tracks),
                     ))));
                     let current_id = ui.get_current_id().to_string();
                     let liked = liked_ids()
@@ -2771,7 +3057,9 @@ fn load_library(
                 ));
             }
             Err(error) => {
-                if state.session_epoch() == epoch {
+                if state.session_epoch() == epoch
+                    && LIBRARY_GENERATION.load(Ordering::Relaxed) == generation
+                {
                     update_ui(&ui, move |ui| ui.set_status_text(error.into()));
                 }
             }
@@ -2835,6 +3123,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|prefs| prefs.clone())
         .unwrap_or_default();
     let audio = spawn_audio();
+    let seek_preview: SeekPreviewSlot = Arc::new(Mutex::new(None));
     {
         // Persist synchronously before quitting, and only then let the 5s
         // force-exit fallback proceed.
@@ -2960,6 +3249,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             handled = true;
             auth::expire_session(&state);
             home_cache::clear();
+            library_cache::clear();
             search_generation.fetch_add(1, Ordering::Relaxed);
             detail_generation.fetch_add(1, Ordering::Relaxed);
             if let Ok(mut history) = detail_history.lock() {
@@ -3156,7 +3446,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     ui.set_status_text("正在检查登录状态…".into());
-    ui.set_login_open(true);
+    // Do not show the QR dialog until the account check actually says the
+    // user is logged out. A network failure keeps it closed and shows an
+    // offline message instead.
+    ui.set_login_open(false);
 
     let initial_local = local_recent()
         .lock()
@@ -3181,6 +3474,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(saved) = load_saved_player() {
         let track = saved.queue[saved.index].clone();
+        let saved_actual_quality = saved.actual_quality.clone();
+        let saved_requested_quality = saved.requested_quality.clone();
         let resume_position = if saved.position.is_finite() {
             saved.position.max(0.0)
         } else {
@@ -3190,21 +3485,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "info",
             "restore",
             &format!(
-                "id={} title={} index={} position={resume_position:.1}s",
-                track.id, track.name, saved.index
+                "id={} title={} index={} position={resume_position:.1}s quality={} requested={}",
+                track.id,
+                track.name,
+                saved.index,
+                if saved_actual_quality.is_empty() {
+                    "-"
+                } else {
+                    saved_actual_quality.as_str()
+                },
+                if saved_requested_quality.is_empty() {
+                    "-"
+                } else {
+                    saved_requested_quality.as_str()
+                }
             ),
         );
+        if let Ok(mut quality) = current_quality_slot().lock() {
+            quality.actual = saved_actual_quality.clone();
+            quality.requested = saved_requested_quality.clone();
+        }
         if let Ok(mut player) = player.lock() {
             player.queue = saved.queue;
             player.index = saved.index;
             player.current = Some(track.clone());
             player.resume_position = resume_position;
         }
-        let restored_quality = track_quality_map()
-            .lock()
-            .ok()
-            .and_then(|map| map.get(&track.id).cloned())
-            .unwrap_or_else(|| snapshot.quality.clone());
+        let restored_quality = if !saved_actual_quality.is_empty() {
+            saved_actual_quality
+        } else if !saved_requested_quality.is_empty() {
+            saved_requested_quality
+        } else {
+            track_quality_map()
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&track.id).cloned())
+                .unwrap_or_else(|| snapshot.quality.clone())
+        };
         let quality_text = quality_label(&restored_quality).to_string();
         ui.set_current_id(track.id.clone().into());
         ui.set_current_title(track.name.clone().into());
@@ -5162,25 +5479,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = weak.clone();
         let player = player.clone();
         let generation = generation.clone();
-        ui.on_seek(move |value| {
+        let seek_preview = seek_preview.clone();
+        ui.on_seek_preview(move |value| {
             if !value.is_finite() {
                 return;
             }
-            let token = generation.load(Ordering::Relaxed);
-            let loaded = audio
-                .snapshot
-                .lock()
-                .map(|snapshot| snapshot.loaded && snapshot.token == token)
-                .unwrap_or(false);
-            if !loaded {
-                if let Ok(mut player) = player.lock() {
-                    player.resume_position = value.max(0.0);
-                }
-            }
-            let _ = audio.tx.send(AudioCmd::Seek { value, token });
+            preview_seek(&seek_preview, value);
             if let Some(ui) = weak.upgrade() {
-                ui.set_progress(value);
-                ui.set_position_text(format_clock(value).into());
+                ui.set_progress(value.max(0.0));
+                ui.set_position_text(format_clock(value.max(0.0)).into());
             }
         });
     }
@@ -5190,25 +5497,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = weak.clone();
         let player = player.clone();
         let generation = generation.clone();
+        let seek_preview = seek_preview.clone();
+        ui.on_seek_commit(move |value| {
+            if !value.is_finite() {
+                return;
+            }
+            commit_seek(&audio, &player, &generation, &seek_preview, value);
+            if let Some(ui) = weak.upgrade() {
+                ui.set_progress(value.max(0.0));
+                ui.set_position_text(format_clock(value.max(0.0)).into());
+            }
+        });
+    }
+
+    {
+        // Older UI paths / accessibility may still emit the single seek
+        // callback; treat it as one committed seek.
+        let audio = audio.clone();
+        let weak = weak.clone();
+        let player = player.clone();
+        let generation = generation.clone();
+        let seek_preview = seek_preview.clone();
+        ui.on_seek(move |value| {
+            if !value.is_finite() {
+                return;
+            }
+            commit_seek(&audio, &player, &generation, &seek_preview, value);
+            if let Some(ui) = weak.upgrade() {
+                ui.set_progress(value.max(0.0));
+                ui.set_position_text(format_clock(value.max(0.0)).into());
+            }
+        });
+    }
+
+    {
+        let audio = audio.clone();
+        let weak = weak.clone();
+        let player = player.clone();
+        let generation = generation.clone();
+        let seek_preview = seek_preview.clone();
         ui.on_seek_lyric(move |time| {
             if !time.is_finite() {
                 return;
             }
-            let token = generation.load(Ordering::Relaxed);
-            let loaded = audio
-                .snapshot
-                .lock()
-                .map(|snapshot| snapshot.loaded && snapshot.token == token)
-                .unwrap_or(false);
-            if !loaded {
-                if let Ok(mut player) = player.lock() {
-                    player.resume_position = time.max(0.0);
-                }
-            }
-            let _ = audio.tx.send(AudioCmd::Seek { value: time, token });
+            commit_seek(&audio, &player, &generation, &seek_preview, time);
             if let Some(ui) = weak.upgrade() {
-                ui.set_progress(time);
-                ui.set_position_text(format_clock(time).into());
+                ui.set_progress(time.max(0.0));
+                ui.set_position_text(format_clock(time.max(0.0)).into());
                 ui.set_lyric_follow(true);
             }
         });
@@ -5832,6 +6167,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let player = player.clone();
         let generation = generation.clone();
         let prefs = prefs.clone();
+        let seek_preview = seek_preview.clone();
         let mut last_audio_error: Option<String> = None;
         let timer = Timer::default();
         timer.start(TimerMode::Repeated, Duration::from_millis(400), move || {
@@ -5872,18 +6208,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ),
                 Some(media::MediaCommand::Seek(value)) => {
                     let value = value.clamp(0.0, ui.get_duration().max(0.01));
-                    let token = generation.load(Ordering::Relaxed);
-                    let loaded = audio
-                        .snapshot
-                        .lock()
-                        .map(|snapshot| snapshot.loaded && snapshot.token == token)
-                        .unwrap_or(false);
-                    if !loaded {
-                        if let Ok(mut player) = player.lock() {
-                            player.resume_position = value.max(0.0);
-                        }
-                    }
-                    let _ = audio.tx.send(AudioCmd::Seek { value, token });
+                    commit_seek(&audio, &player, &generation, &seek_preview, value);
                     ui.set_progress(value);
                     ui.set_position_text(format_clock(value).into());
                     ui.set_lyric_follow(true);
@@ -5903,6 +6228,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if snapshot.token != current_token && snapshot.token != u64::MAX {
                 return;
             }
+            let seeking = ui.get_seeking();
+            let now = Instant::now();
+            let mut active_preview: Option<f32> = None;
+            if let Ok(mut slot) = seek_preview.lock() {
+                if let Some((target, deadline)) = *slot {
+                    if seeking || now < deadline {
+                        active_preview = Some(target);
+                    } else {
+                        *slot = None;
+                    }
+                }
+            }
+            if let Some(target) = active_preview {
+                if !seeking && snapshot.loaded && (snapshot.position - target).abs() <= 1.5 {
+                    if let Ok(mut slot) = seek_preview.lock() {
+                        *slot = None;
+                    }
+                    active_preview = None;
+                }
+            }
+            let display_position = active_preview.unwrap_or(snapshot.position);
+            let hold_position = seeking || active_preview.is_some();
             set_media_playing(snapshot.playing);
             if ui.get_window_minimized() {
                 // Keep media keys and auto-advance working while the window is
@@ -5918,6 +6265,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if snapshot.ended {
                     if CURRENT_TRIAL.load(Ordering::Relaxed) {
                         handle_trial_end(&ui, &audio);
+                        return;
+                    }
+                    if !ended_is_natural(&snapshot) {
+                        if let Ok(mut snap) = audio.snapshot.lock() {
+                            snap.ended = false;
+                            snap.loaded = false;
+                            snap.playing = false;
+                            snap.error =
+                                Some("音频数据不完整或解码失败，已停止自动切换下一首".to_string());
+                        }
                         return;
                     }
                     if let Ok(mut snap) = audio.snapshot.lock() {
@@ -5949,15 +6306,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     last_audio_error = Some(error.clone());
                     ui.set_status_text(error.into());
                 }
+                if let Ok(mut slot) = seek_preview.lock() {
+                    *slot = None;
+                }
+                set_media_playing(false);
                 ui.set_loading(false);
                 ui.set_playing(false);
                 return;
             }
             last_audio_error = None;
-            if snapshot.loaded || snapshot.ended {
+            let seek_error = audio
+                .snapshot
+                .lock()
+                .ok()
+                .and_then(|mut state| state.seek_error.take());
+            if let Some(error) = seek_error {
+                if let Ok(mut slot) = seek_preview.lock() {
+                    *slot = None;
+                }
+                set_status_temp(&ui, error, Duration::from_millis(3200));
+            }
+            if (snapshot.loaded || snapshot.ended) && !hold_position {
                 let duration = ui.get_duration().max(0.01);
-                ui.set_progress(snapshot.position.min(duration));
-                ui.set_position_text(format_clock(snapshot.position).into());
+                ui.set_progress(display_position.min(duration));
+                ui.set_position_text(format_clock(display_position).into());
             }
             if snapshot.loaded {
                 if ui.get_status_text().as_str() == "正在加载音源…" {
@@ -5977,7 +6349,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if !lines.is_empty() {
                     let mut index = 0;
                     for (i, line) in lines.iter().enumerate() {
-                        if line.time as f32 <= snapshot.position {
+                        if line.time as f32 <= display_position {
                             index = i;
                         }
                     }
@@ -5991,6 +6363,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if snapshot.ended {
                 if CURRENT_TRIAL.load(Ordering::Relaxed) {
                     handle_trial_end(&ui, &audio);
+                    return;
+                }
+                if !ended_is_natural(&snapshot) {
+                    if let Ok(mut snap) = audio.snapshot.lock() {
+                        snap.ended = false;
+                        snap.loaded = false;
+                        snap.playing = false;
+                        snap.error =
+                            Some("音频数据不完整或解码失败，已停止自动切换下一首".to_string());
+                    }
+                    set_media_playing(false);
+                    ui.set_loading(false);
+                    ui.set_playing(false);
+                    ui.set_status_text("音频数据不完整或解码失败，已停止自动切换下一首".into());
                     return;
                 }
                 if let Ok(mut snap) = audio.snapshot.lock() {
@@ -6021,7 +6407,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let catalog = catalog.clone();
         runtime.spawn(async move {
             match auth::auth_status(&state).await {
-                Ok(Some(account)) => {
+                auth::SessionStatus::LoggedIn(account) => {
                     update_ui(&weak, move |ui| {
                         ui.set_logged_in(true);
                         ui.set_login_open(false);
@@ -6037,21 +6423,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     load_home(&task_runtime, state.clone(), weak.clone(), catalog.clone());
                     load_library(&task_runtime, state.clone(), weak.clone(), catalog);
                 }
-                Ok(None) => {
+                auth::SessionStatus::Offline(cached_account) => {
+                    let has_cached_account = cached_account.is_some();
+                    update_ui(&weak, move |ui| {
+                        if let Some(account) = cached_account {
+                            ui.set_logged_in(true);
+                            let initial = initial_for(&account.nickname);
+                            ui.set_account_name(account.nickname.into());
+                            ui.set_account_id(account.user_id.into());
+                            ui.set_account_initial(initial.into());
+                        } else {
+                            ui.set_logged_in(false);
+                        }
+                        ui.set_login_open(false);
+                        ui.set_status_text(
+                            "网络不可用，正在显示缓存内容；恢复网络后会自动重试".into(),
+                        );
+                    });
+                    load_home(&task_runtime, state.clone(), weak.clone(), catalog.clone());
+                    if has_cached_account {
+                        load_library(&task_runtime, state.clone(), weak.clone(), catalog);
+                    }
+                }
+                auth::SessionStatus::LoggedOut | auth::SessionStatus::Unknown => {
                     update_ui(&weak, move |ui| {
                         ui.set_login_open(true);
                         ui.set_status_text("请扫码登录，或导入网页版 Cookie".into());
                         ui.invoke_refresh_qr();
                     });
                     // Public recommendations are available without login.
-                    load_home(&task_runtime, state.clone(), weak.clone(), catalog.clone());
-                }
-                Err(error) => {
-                    update_ui(&weak, move |ui| {
-                        ui.set_login_open(true);
-                        ui.set_status_text(error.into());
-                        ui.invoke_refresh_qr();
-                    });
                     load_home(&task_runtime, state.clone(), weak.clone(), catalog.clone());
                 }
             }
@@ -6076,7 +6476,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{detail_share_url, playlist_id_from_input};
+    use super::{detail_share_url, playlist_id_from_input, quality_label};
+
+    #[test]
+    fn quality_label_does_not_claim_extreme_for_unknown_levels() {
+        assert_eq!(quality_label("hires"), "Hi-Res");
+        assert_eq!(quality_label("lossless"), "无损");
+        assert_eq!(quality_label("standard"), "标准");
+        assert_eq!(quality_label("jymaster"), "未知");
+        assert_eq!(quality_label(""), "未知");
+    }
 
     #[test]
     fn playlist_id_accepts_plain_numbers() {

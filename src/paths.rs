@@ -14,6 +14,12 @@ pub fn auth_path() -> PathBuf {
     data_dir().join("netease-auth.bin")
 }
 
+/// Non-secret account profile cache, used to render the offline UI before the
+/// network answers. Cookies remain in the DPAPI-protected file above.
+pub fn account_cache_path() -> PathBuf {
+    data_dir().join("account.json")
+}
+
 pub fn log_dir() -> PathBuf {
     data_dir().join("logs")
 }

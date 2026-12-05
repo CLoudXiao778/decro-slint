@@ -802,7 +802,10 @@ component SeekBar inherits Rectangle {
     in property <float> maximum;
     in property <bool> playing;
     in property <bool> low-power;
+    in-out property <bool> seeking;
     callback seek(float);
+    callback seek-preview(float);
+    callback seek-commit(float);
     height: 26px;
     property <length> fill-width: root.maximum > 0
         ? min(root.width, root.width * max(0, min(1, root.value / root.maximum)))
@@ -851,12 +854,17 @@ component SeekBar inherits Rectangle {
         visible: root.maximum > 0;
     }
     tap := TouchArea {
-        clicked => {
-            root.seek(root.maximum * max(0, min(1, tap.mouse-x / self.width)));
-        }
-        moved => {
-            if (tap.pressed) {
-                root.seek(root.maximum * max(0, min(1, tap.mouse-x / self.width)));
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) {
+                root.seeking = true;
+                root.seek-preview(root.maximum * max(0, min(1, tap.mouse-x / self.width)));
+            } else if (event.kind == PointerEventKind.move && tap.pressed) {
+                root.seek-preview(root.maximum * max(0, min(1, tap.mouse-x / self.width)));
+            } else if (event.kind == PointerEventKind.up) {
+                root.seek-commit(root.maximum * max(0, min(1, tap.mouse-x / self.width)));
+                root.seeking = false;
+            } else if (event.kind == PointerEventKind.cancel) {
+                root.seeking = false;
             }
         }
     }
@@ -1086,6 +1094,7 @@ export component AppWindow inherits Window {
     in property <bool> loading;
     in property <bool> current-liked;
     in-out property <float> progress;
+    in-out property <bool> seeking: false;
     in property <float> duration;
     in-out property <float> volume: 0.64;
     in-out property <bool> player-open;
@@ -1158,6 +1167,8 @@ export component AppWindow inherits Window {
     callback next();
     callback prev();
     callback seek(float);
+    callback seek-preview(float);
+    callback seek-commit(float);
     callback volume-changed(float);
     callback volume-released(float);
     callback seek-lyric(float);
@@ -3112,7 +3123,9 @@ export component AppWindow inherits Window {
                     maximum: root.duration;
                     playing: root.playing && !root.window-minimized;
                     low-power: root.low-power;
-                    seek(value) => { root.seek(value); }
+                    seeking <=> root.seeking;
+                    seek-preview(value) => { root.seek-preview(value); }
+                    seek-commit(value) => { root.seek-commit(value); }
                 }
                 HorizontalLayout {
                     Text { text: root.position-text; color: #ffffff7a; font-size: 12px; }
