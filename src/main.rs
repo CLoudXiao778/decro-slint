@@ -2663,21 +2663,30 @@ fn home_parts(home: &netease::HomeFeed) -> HomeParts {
 /// Render the home feed models. Shared by the first-frame cache snapshot and
 /// the refreshed result; status text/cover requests are handled by callers.
 fn render_home_models(ui: &Weak<AppWindow>, home: &netease::HomeFeed) {
-    let parts = home_parts(home);
-    let recent_items = track_items_for_ui(&home.recent);
-    let daily_items = track_items_for_ui(&home.daily);
-    let new_items = track_items_for_ui(&home.new_songs);
-    let shelf_items = playlist_items_for_ui(&parts.shelf);
-    let recommend_items = playlist_items_for_ui(&parts.recommend_all);
-    let daily_first = home.daily.first().cloned();
-    let daily_count = home.daily.len();
-    let feature = parts.feature;
+    // Slint's TrackItem/PlaylistItem contain non-Send image handles, so the
+    // conversion must happen inside the event-loop closure. HomeFeed itself
+    // is plain data and can cross threads.
+    let home = netease::HomeFeed::clone(home);
     update_ui(ui, move |ui| {
-        ui.set_recent_tracks(ModelRc::from(Rc::new(VecModel::from(recent_items))));
-        ui.set_daily_tracks(ModelRc::from(Rc::new(VecModel::from(daily_items))));
-        ui.set_new_tracks(ModelRc::from(Rc::new(VecModel::from(new_items))));
-        ui.set_playlists(ModelRc::from(Rc::new(VecModel::from(shelf_items))));
-        ui.set_recommend_all(ModelRc::from(Rc::new(VecModel::from(recommend_items))));
+        let parts = home_parts(&home);
+        let daily_first = home.daily.first().cloned();
+        let daily_count = home.daily.len();
+        let feature = parts.feature;
+        ui.set_recent_tracks(ModelRc::from(Rc::new(VecModel::from(track_items_for_ui(
+            &home.recent,
+        )))));
+        ui.set_daily_tracks(ModelRc::from(Rc::new(VecModel::from(track_items_for_ui(
+            &home.daily,
+        )))));
+        ui.set_new_tracks(ModelRc::from(Rc::new(VecModel::from(track_items_for_ui(
+            &home.new_songs,
+        )))));
+        ui.set_playlists(ModelRc::from(Rc::new(VecModel::from(
+            playlist_items_for_ui(&parts.shelf),
+        ))));
+        ui.set_recommend_all(ModelRc::from(Rc::new(VecModel::from(
+            playlist_items_for_ui(&parts.recommend_all),
+        ))));
 
         let daily_tint = daily_first
             .as_ref()
@@ -2754,7 +2763,7 @@ fn load_home(
             } else {
                 let catalog = catalog.lock().ok();
                 catalog.and_then(|catalog| {
-                    if catalog.recommended.is_empty()
+                    if catalog.playlists.is_empty()
                         && catalog.daily.is_empty()
                         && catalog.new_songs.is_empty()
                     {
@@ -5521,9 +5530,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     {
-        let audio = audio.clone();
         let weak = weak.clone();
-        let player = player.clone();
         let generation = generation.clone();
         let seek_preview = seek_preview.clone();
         ui.on_seek_preview(move |value| {
