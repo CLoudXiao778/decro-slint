@@ -4455,19 +4455,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     Err(error) => {
-                        if let Ok(mut set) = liked_ids().lock() {
-                            if liked {
-                                set.insert(id.clone());
-                            } else {
-                                set.remove(&id);
-                            }
-                        }
-                        update_ui(&weak, move |ui| {
-                            if ui.get_current_id().as_str() == id.as_str() {
-                                ui.set_current_liked(liked);
-                            }
-                            set_status_temp(&ui, error, Duration::from_millis(3200));
-                        });
+                        update_ui(&weak, move |ui| ui.set_status_text(error.into()));
                     }
                 }
             });
@@ -6378,7 +6366,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         });
                     }
-                    Err(error) => update_ui(&weak, move |ui| ui.set_status_text(error.into())),
+                    Err(error) => {
+                        if let Ok(mut set) = liked_ids().lock() {
+                            if liked {
+                                set.insert(id.clone());
+                            } else {
+                                set.remove(&id);
+                            }
+                        }
+                        update_ui(&weak, move |ui| {
+                            if ui.get_current_id().as_str() == id.as_str() {
+                                ui.set_current_liked(liked);
+                            }
+                            set_status_temp(&ui, error, Duration::from_millis(3200));
+                        });
+                    }
                 }
             });
         });
