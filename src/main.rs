@@ -4435,6 +4435,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // QR dialog; it must never clear credentials itself.
     {
         let weak = weak.clone();
+        let state = state.clone();
         let runtime = runtime.clone();
         let catalog = catalog.clone();
         let search_generation = search_generation.clone();
