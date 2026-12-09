@@ -1118,9 +1118,26 @@ pub async fn recover_account(state: &AppState) -> Option<Account> {
     if !has_auth_cookie(&cookies) {
         return None;
     }
+    let epoch = state.session_epoch();
     let account = fetch_account_with_retry(state, &cookies).await?;
+    if state.session_epoch() != epoch {
+        crate::logger::log(
+            "info",
+            "auth",
+            "account recovery discarded: session changed",
+        );
+        return None;
+    }
     save_cached_account(&account);
-    state.set_session(Some(cookies), Some(account.clone()));
+    // The account lookup may have rotated cookies through Set-Cookie. Keep the
+    // live C jar as the source so the Rust mirror and DPAPI stay consistent.
+    let live = current_cookies(state);
+    let kept = if live.trim().is_empty() {
+        cookies
+    } else {
+        live
+    };
+    state.set_session(Some(kept), Some(account.clone()));
     Some(account)
 }
 
