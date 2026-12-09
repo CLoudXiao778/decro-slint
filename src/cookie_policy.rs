@@ -292,7 +292,7 @@ mod tests {
     #[test]
     fn stale_epoch_discards_every_cookie() {
         let filtered = filter_set_cookies(
-            "MUSIC_U=new; NMTID=guest",
+            "MUSIC_U=new\nNMTID=guest",
             &CookieFilterContext {
                 request_epoch: 6,
                 ..context()
@@ -309,7 +309,7 @@ mod tests {
     #[test]
     fn login_response_can_create_auth_cookies() {
         let filtered = filter_set_cookies(
-            "MUSIC_U=new; __csrf=csrf",
+            "MUSIC_U=new\n__csrf=csrf",
             &CookieFilterContext {
                 request_authenticated: false,
                 request_epoch: 3,
@@ -332,7 +332,7 @@ mod tests {
 
     #[test]
     fn authenticated_refresh_may_rotate_music_u() {
-        let filtered = filter_set_cookies("MUSIC_U=rotated; __csrf=next", &context());
+        let filtered = filter_set_cookies("MUSIC_U=rotated\n__csrf=next", &context());
         assert_eq!(
             filtered
                 .kept_names
@@ -361,7 +361,7 @@ mod tests {
     #[test]
     fn guest_session_may_store_non_auth_cookies_but_not_auth_cookies() {
         let filtered = filter_set_cookies(
-            "NMTID=guest; MUSIC_U=guest",
+            "NMTID=guest\nMUSIC_U=guest",
             &CookieFilterContext {
                 request_authenticated: false,
                 request_epoch: 1,
