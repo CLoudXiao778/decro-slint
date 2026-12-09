@@ -2,6 +2,7 @@
 
 mod audio_buffer;
 mod auth;
+mod cookie_policy;
 mod cover_cache;
 mod home_cache;
 mod libnetease;
@@ -1795,6 +1796,7 @@ fn save_before_exit(player: &Arc<Mutex<Player>>, audio: &AudioHandle, generation
     let position = current_position(audio, player, generation);
     save_player(player, position);
     cover_cache::save_index();
+    crate::auth::persist_live_cookies();
 }
 
 #[cfg(windows)]
@@ -4401,12 +4403,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let state = state.clone();
         let cookie_timer = Timer::default();
         cookie_timer.start(TimerMode::Repeated, Duration::from_secs(15), move || {
-            if let Some(raw) = crate::libnetease::take_pending_set_cookies() {
-                state.merge_set_cookie(&raw);
-                if let Some(merged) = state.cookie_header() {
-                    crate::libnetease::merge_cookies(&merged);
+            let epoch = crate::state::cookie_epoch();
+            if let Some(raw) = crate::libnetease::take_pending_set_cookies(epoch) {
+                if state.merge_set_cookie(&raw, "timer", epoch) {
+                    crate::auth::persist_state_cookies(&state);
                 }
-                crate::auth::persist_state_cookies(&state);
             }
         });
         std::mem::forget(cookie_timer);
@@ -4429,13 +4430,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         std::mem::forget(session_timer);
     }
-    // A 301 from the refresh endpoint is a real logout, not a transient
-    // network error. Drop the stale personal UI immediately and open the QR
-    // dialog; otherwise the app looks logged in while every VIP URL request
-    // is anonymous and returns 30s trials.
+    // Auth clears credentials only after a confirmed 301 plus an independent
+    // account check. This timer only drops the stale personal UI and opens the
+    // QR dialog; it must never clear credentials itself.
     {
         let weak = weak.clone();
-        let state = state.clone();
         let runtime = runtime.clone();
         let catalog = catalog.clone();
         let search_generation = search_generation.clone();
@@ -4453,7 +4452,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return;
             }
             handled = true;
-            auth::expire_session(&state);
             home_cache::clear();
             library_cache::clear();
             clear_detail_cache();

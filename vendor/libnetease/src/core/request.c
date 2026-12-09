@@ -191,7 +191,7 @@ char *ne_global_cookie_header(void) { return jar_cookie_header_alloc(); }
  *
  * 落盘放在这里（而不是"每次请求结束"）：只有服务端真的轮转了 cookie 才需要
  * 持久化，而带 Set-Cookie 的响应是少数。写盘条件是内容指纹有变化。 */
-static void jar_sync_set_cookies(const char *set_cookies) {
+void ne_jar_apply_set_cookies(const char *set_cookies) {
     if (!set_cookies || !*set_cookies) return;
     char *copy = ne_xstrdup(set_cookies);
     jar_lock();
@@ -283,7 +283,7 @@ static ne_resp *finish(ne_http_resp *h) {
         r->body_len = strlen(r->body);
         r->err = 1;
     } else {
-        jar_sync_set_cookies(h ? h->set_cookies : NULL);
+        ne_jar_apply_set_cookies(h ? h->set_cookies : NULL);
         /* 按**长度**复制，不能用 ne_xstrdup —— 那个走 strlen，而压缩响应体
          * 里必然出现 0x00 字节（见下面 decompress_json_body）。用 strlen 会
          * 把 body 截到第一个 NUL，而 body_len 仍是原始长度，随后按 body_len

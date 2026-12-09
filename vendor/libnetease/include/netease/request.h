@@ -43,6 +43,10 @@ struct ne_jar *ne_global_jar(void);
  * (Android importCookies); unlike ne_global_jar, safe alongside in-flight
  * requests on a multi-threaded host. */
 void ne_jar_import_cookies(const char *cookie_str);
+/* Apply already-filtered Set-Cookie lines with Max-Age/Expires deletion
+ * semantics. Used by the host when direct HTTP responses bypass the C
+ * transport. */
+void ne_jar_apply_set_cookies(const char *set_cookies);
 
 /* API base URL. Default "https://music.163.com". Priority: explicit
  * ne_set_api_base() (highest) -> NE_API_BASE env (CLI/test hook) -> default.

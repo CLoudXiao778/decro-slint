@@ -187,7 +187,11 @@ async fn get_json(state: &AppState, path: &str, query: &[(&str, String)]) -> Res
     } else {
         state.cookie_header()
     };
-    if let Some(cookies) = cookies {
+    let request_epoch = crate::state::cookie_epoch();
+    let request_authenticated = cookies
+        .as_deref()
+        .is_some_and(crate::cookie_policy::has_auth_cookie);
+    if let Some(cookies) = cookies.as_deref() {
         request = request.header(reqwest::header::COOKIE, cookies);
     }
     let response = request
@@ -203,11 +207,18 @@ async fn get_json(state: &AppState, path: &str, query: &[(&str, String)]) -> Res
         .collect::<Vec<_>>()
         .join("\n");
     if !set_cookies.is_empty() {
-        state.merge_set_cookie(&set_cookies);
-        if let Some(merged) = state.cookie_header() {
-            crate::libnetease::merge_cookies(&merged);
+        let filtered = crate::libnetease::filter_response_set_cookies(
+            &set_cookies,
+            path,
+            request_authenticated,
+            request_epoch,
+        );
+        if crate::libnetease::apply_filtered_response_cookies(&filtered, path, request_epoch) {
+            let merge_epoch = crate::state::cookie_epoch();
+            if state.merge_set_cookie(&filtered.kept, path, merge_epoch) {
+                crate::auth::persist_state_cookies(state);
+            }
         }
-        crate::auth::persist_state_cookies(state);
     }
     if !response.status().is_success() {
         return Err(format!("网易云接口返回 HTTP {}", response.status()));

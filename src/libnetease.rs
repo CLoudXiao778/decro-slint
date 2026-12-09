@@ -13,6 +13,9 @@ use libc::c_long;
 use rand::Rng;
 use serde_json::Value;
 
+use crate::cookie_policy::{self, CookieFilterContext, FilteredSetCookies, PendingSetCookies};
+use crate::state;
+
 const USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 const MAC_UA: &str =
@@ -73,6 +76,7 @@ extern "C" {
     fn ne_set_cookie_file(path: *const c_char);
     fn ne_jar_reload();
     fn ne_jar_import_cookies(cookie_str: *const c_char);
+    fn ne_jar_apply_set_cookies(set_cookies: *const c_char);
     fn ne_global_cookie_header() -> *mut c_char;
 
     fn ne_qr_get_key(
@@ -113,7 +117,7 @@ static TRANSPORT: NeHttpTransport = NeHttpTransport {
 static INIT: OnceLock<()> = OnceLock::new();
 static CRYPTO_LOCK: Mutex<()> = Mutex::new(());
 static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
-static PENDING_SET_COOKIES: Mutex<Option<String>> = Mutex::new(None);
+static PENDING_SET_COOKIES: Mutex<Option<PendingSetCookies>> = Mutex::new(None);
 
 fn cstring(value: &str) -> CString {
     CString::new(value).unwrap_or_else(|_| CString::new("").expect("empty CString"))
@@ -178,43 +182,160 @@ pub fn cookie_header() -> String {
     }
 }
 
-fn note_set_cookies(value: &str) {
+fn note_set_cookies(value: &str, source: &str, epoch: u64) {
     if value.trim().is_empty() {
         return;
     }
-    // Log names only: Set-Cookie values are password-equivalent. The names
-    // are enough to tell whether MUSIC_U / __csrf actually rotated.
     let names = value
         .lines()
         .filter_map(|line| line.split('=').next())
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .collect::<Vec<_>>();
-    if !names.is_empty() {
-        let important = names.iter().any(|name| {
-            ["MUSIC_U", "MUSIC_R_U", "MUSIC_A", "__csrf"]
-                .iter()
-                .any(|candidate| candidate.eq_ignore_ascii_case(*name))
-        });
-        crate::logger::log(
-            if important { "info" } else { "debug" },
-            "auth",
-            &format!("set-cookie names={} count={}", names.join(","), names.len()),
-        );
-    }
+    crate::logger::log(
+        "debug",
+        "auth",
+        &format!(
+            "set-cookie pending source={source} epoch={epoch} names={} count={}",
+            names.join(","),
+            names.len()
+        ),
+    );
     if let Ok(mut slot) = PENDING_SET_COOKIES.lock() {
-        let entry = slot.get_or_insert_with(String::new);
-        if !entry.is_empty() {
-            entry.push('\n');
-        }
-        entry.push_str(value);
+        slot.get_or_insert_with(PendingSetCookies::default)
+            .push(value, epoch);
     }
 }
 
-/// Take `Set-Cookie` lines observed by the C transport so the Rust layer can
-/// keep its own cookie jar and DPAPI file in sync.
-pub fn take_pending_set_cookies() -> Option<String> {
-    PENDING_SET_COOKIES.lock().ok()?.take()
+/// Take `Set-Cookie` lines observed by the C transport. Lines captured before
+/// a login/logout/rotation are discarded because their epoch no longer matches.
+pub fn take_pending_set_cookies(epoch: u64) -> Option<String> {
+    let mut slot = PENDING_SET_COOKIES.lock().ok()?;
+    let pending = slot.as_mut()?;
+    let before = pending.lines.len();
+    let lines = pending.take_if_epoch(epoch);
+    if lines.is_none() && before > 0 {
+        crate::logger::log(
+            "info",
+            "auth",
+            &format!(
+                "pending set-cookie discarded: session epoch changed (pending_epoch={})",
+                pending.epoch
+            ),
+        );
+    }
+    lines
+}
+
+pub fn clear_pending_set_cookies(reason: &str) {
+    if let Ok(mut slot) = PENDING_SET_COOKIES.lock() {
+        if let Some(pending) = slot.take() {
+            if !pending.lines.trim().is_empty() {
+                crate::logger::log(
+                    "info",
+                    "auth",
+                    &format!(
+                        "pending set-cookie cleared reason={reason} epoch={} count={}",
+                        pending.epoch,
+                        pending.lines.lines().count()
+                    ),
+                );
+            }
+        }
+    }
+}
+
+/// Apply filtered Set-Cookie lines to the live C jar (direct reqwest responses
+/// do not pass through the C transport). This function preserves the C jar's
+/// Max-Age/Expires deletion semantics.
+pub fn apply_set_cookies(raw: &str) {
+    if raw.trim().is_empty() {
+        return;
+    }
+    init();
+    let raw = cstring(raw);
+    unsafe {
+        ne_jar_apply_set_cookies(raw.as_ptr());
+    }
+}
+
+/// Filter a response's Set-Cookie headers against the current cookie session
+/// and log exactly what was kept or ignored (names + fingerprints, never
+/// values).
+pub fn filter_response_set_cookies(
+    raw: &str,
+    source: &str,
+    request_authenticated: bool,
+    request_epoch: u64,
+) -> FilteredSetCookies {
+    let current_epoch = state::cookie_epoch();
+    let current_authenticated = state::cookie_session_authenticated();
+    let filtered = cookie_policy::filter_set_cookies(
+        raw,
+        &CookieFilterContext {
+            request_authenticated,
+            request_epoch,
+            current_epoch,
+            current_authenticated,
+            login_request: cookie_policy::is_login_path(source),
+            allow_auth_delete: false,
+        },
+    );
+    let level = if filtered.has_auth_update() || !filtered.ignored.is_empty() {
+        "info"
+    } else {
+        "debug"
+    };
+    crate::logger::log(
+        level,
+        "auth",
+        &format!(
+            "set-cookie source={source} auth_request={request_authenticated} session_auth={current_authenticated} epoch_ok={} {}",
+            request_epoch == current_epoch,
+            filtered.summary()
+        ),
+    );
+    filtered
+}
+
+/// Commit filtered lines to the pending Rust mirror. If an auth cookie was
+/// kept, bump the cookie epoch first so every response already in flight is
+/// discarded instead of rotating the new session back.
+pub fn commit_response_set_cookies(filtered: &FilteredSetCookies, source: &str) {
+    if filtered.kept.trim().is_empty() {
+        return;
+    }
+    if filtered.has_auth_update() {
+        state::begin_cookie_session(true);
+    }
+    let epoch = state::cookie_epoch();
+    note_set_cookies(&filtered.kept, source, epoch);
+}
+
+/// Apply filtered lines to the live C jar and queue them for the Rust mirror,
+/// but only if the session epoch still matches the request that produced them.
+pub fn apply_filtered_response_cookies(
+    filtered: &FilteredSetCookies,
+    source: &str,
+    request_epoch: u64,
+) -> bool {
+    if filtered.kept.trim().is_empty() {
+        return false;
+    }
+    if state::cookie_epoch() != request_epoch {
+        crate::logger::log(
+            "info",
+            "auth",
+            &format!(
+                "set-cookie dropped source={source} reason=epoch-changed request_epoch={request_epoch} current_epoch={}",
+                state::cookie_epoch()
+            ),
+        );
+        return false;
+    }
+    apply_set_cookies(&filtered.kept);
+    commit_response_set_cookies(filtered, source);
+    true
 }
 
 fn cookie_pairs(header: &str) -> Vec<(String, String)> {
@@ -866,6 +987,8 @@ unsafe fn transport_impl(
     let content_type = read_c_string(content_type);
     let cookie = read_c_string(cookie_header);
     let agent = read_c_string(user_agent);
+    let request_epoch = state::cookie_epoch();
+    let request_authenticated = cookie_policy::has_auth_cookie(&cookie);
 
     crate::logger::log(
         "debug",
@@ -916,7 +1039,19 @@ unsafe fn transport_impl(
                 .filter(|value| !value.is_empty())
                 .collect::<Vec<_>>()
                 .join("\n");
-            note_set_cookies(&set_cookies);
+            let filtered = if set_cookies.trim().is_empty() {
+                FilteredSetCookies::default()
+            } else {
+                filter_response_set_cookies(
+                    &set_cookies,
+                    &safe_url,
+                    request_authenticated,
+                    request_epoch,
+                )
+            };
+            // Apply inside the transport, before returning, so the C response
+            // layer has nothing left to apply after the policy decision.
+            apply_filtered_response_cookies(&filtered, &safe_url, request_epoch);
             const MAX_TRANSPORT_BYTES: usize = 16 * 1024 * 1024;
             if response
                 .content_length()
@@ -930,16 +1065,9 @@ unsafe fn transport_impl(
                 );
             }
             match response.bytes() {
-                Ok(bytes) if bytes.len() <= MAX_TRANSPORT_BYTES => make_response(
-                    status,
-                    bytes.to_vec(),
-                    if set_cookies.is_empty() {
-                        None
-                    } else {
-                        Some(set_cookies)
-                    },
-                    None,
-                ),
+                Ok(bytes) if bytes.len() <= MAX_TRANSPORT_BYTES => {
+                    make_response(status, bytes.to_vec(), None, None)
+                }
                 Ok(_) => make_response(
                     status,
                     Vec::new(),
