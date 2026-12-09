@@ -113,7 +113,7 @@ impl FilteredSetCookies {
                 self.kept_names
                     .iter()
                     .filter(|name| !is_auth_cookie_name(name.as_str()))
-                    .map(|name| name.to_string()),
+                    .map(|name| name.as_str().to_string()),
             )
             .collect::<Vec<_>>()
             .join(",");
