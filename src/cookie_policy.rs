@@ -54,6 +54,25 @@ pub fn cookie_header(map: &BTreeMap<String, String>) -> String {
         .join("; ")
 }
 
+/// Cookie names only, for redacted request diagnostics.
+pub fn cookie_names(cookies: &str) -> Vec<String> {
+    cookie_map(cookies).into_keys().collect()
+}
+
+/// Case-insensitive lookup that returns the value only to the caller; callers
+/// must never put the value itself into a log line.
+pub fn cookie_value<'a>(cookies: &'a str, expected: &str) -> Option<&'a str> {
+    cookies.split(';').find_map(|part| {
+        let (name, value) = part.trim().split_once('=')?;
+        if name.eq_ignore_ascii_case(expected) {
+            let value = value.trim();
+            (!value.is_empty()).then_some(value)
+        } else {
+            None
+        }
+    })
+}
+
 /// Short, non-reversible fingerprint for diagnostics. Cookie values are
 /// password-equivalent and must never be logged.
 pub fn cookie_fingerprint(value: &str) -> String {
@@ -411,6 +430,15 @@ mod tests {
         );
         assert_eq!(cookie_fingerprint("abc"), cookie_fingerprint("abc"));
         assert_ne!(cookie_fingerprint("abc"), cookie_fingerprint("def"));
+        assert_eq!(
+            crate::cookie_policy::cookie_names(text),
+            vec!["MUSIC_U", "NMTID", "__csrf"]
+        );
+        assert_eq!(
+            crate::cookie_policy::cookie_value(text, "__CSRF"),
+            Some("def")
+        );
+        assert_eq!(crate::cookie_policy::cookie_value(text, "MUSIC_R_U"), None);
     }
 
     #[test]

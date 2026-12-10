@@ -2446,6 +2446,24 @@ fn cover_url(url: &str, size: u32) -> String {
     format!("{base}?param={size}y{size}")
 }
 
+/// A cached cover may have been written at another requested size (for
+/// example 500px before a layout change). The render key stays exact; the
+/// preloader may decode a larger/smaller variant if that is what is on disk.
+fn cover_endpoint_variants(endpoint: &str) -> Vec<String> {
+    if endpoint.is_empty() {
+        return Vec::new();
+    }
+    let base = endpoint.split('?').next().unwrap_or(endpoint);
+    let mut variants = vec![endpoint.to_string()];
+    for size in [500u32, 256, 120, 80] {
+        let candidate = format!("{base}?param={size}y{size}");
+        if !variants.contains(&candidate) {
+            variants.push(candidate);
+        }
+    }
+    variants
+}
+
 async fn fetch_cover(state: &AppState, url: String) -> Option<PathBuf> {
     if url.is_empty() {
         return None;
@@ -3684,19 +3702,22 @@ fn home_preload_endpoints(home: &netease::HomeFeed) -> Vec<String> {
             playlist_cover_size(PlaylistTarget::Home),
         ));
     }
-    for playlist in parts.recommend_all.iter().take(10) {
+    // The recommendation page renders 30 rows; preload all of them so the
+    // first open of "更多" never starts from placeholders when the disk cache
+    // already has the artwork.
+    for playlist in parts.recommend_all.iter().take(30) {
         endpoints.push(cover_url(
             &playlist.cover_url,
             playlist_cover_size(PlaylistTarget::RecommendAll),
         ));
     }
-    for (index, track) in home.recent.iter().take(12).enumerate() {
+    for (index, track) in home.recent.iter().take(20).enumerate() {
         endpoints.push(cover_url(
             &track.cover_url,
             track_cover_size(TrackTarget::Recent, index),
         ));
     }
-    for (index, track) in home.daily.iter().take(12).enumerate() {
+    for (index, track) in home.daily.iter().take(20).enumerate() {
         endpoints.push(cover_url(
             &track.cover_url,
             track_cover_size(TrackTarget::Daily, index),
@@ -3716,20 +3737,42 @@ fn home_preload_endpoints(home: &netease::HomeFeed) -> Vec<String> {
 /// network refresh.
 async fn preload_covers(endpoints: Vec<String>) -> CoverImages {
     tokio::task::spawn_blocking(move || {
+        let started = Instant::now();
+        let total = endpoints.len();
         let mut covers = CoverImages::new();
         let mut seen = std::collections::HashSet::new();
+        let mut hits = 0usize;
+        let mut misses = 0usize;
         for endpoint in endpoints {
             if endpoint.is_empty() || !seen.insert(endpoint.clone()) {
                 continue;
             }
-            if let Some(path) = cover_cache::cached_path(&endpoint) {
-                if let Some(buffer) = cover_buffer(&path) {
-                    covers.insert(endpoint, buffer);
-                } else {
+            let mut decoded = None;
+            for candidate in cover_endpoint_variants(&endpoint) {
+                if let Some(path) = cover_cache::cached_path(&candidate) {
+                    if let Some(buffer) = cover_buffer(&path) {
+                        decoded = Some(buffer);
+                        break;
+                    }
                     cover_cache::forget_path(&path);
                 }
             }
+            if let Some(buffer) = decoded {
+                covers.insert(endpoint, buffer);
+                hits += 1;
+            } else {
+                misses += 1;
+            }
         }
+        crate::logger::log(
+            "info",
+            "cover",
+            &format!(
+                "preload endpoints={total} unique={} hits={hits} misses={misses} elapsed_ms={}",
+                seen.len(),
+                started.elapsed().as_millis()
+            ),
+        );
         covers
     })
     .await
@@ -8424,7 +8467,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ui.set_status_text("正在重新检查登录状态…".into());
                             });
                             let state = state.clone();
-                            runtime.spawn(async move {
+                            task_runtime.spawn(async move {
                                 auth::maintain_session(&state).await;
                             });
                         }
@@ -8454,15 +8497,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        commit_detail_navigation, cover_url, detail_share_url, filter_library_playlists,
-        filter_library_tracks, lyric_index_at, lyric_is_long, lyric_item_for_ui, manual_next_index,
-        manual_prev_index, natural_next_index, playlist_id_from_input, qr_countdown_text,
-        qr_poll_should_continue, qr_retry_delay, quality_label, search_back_action,
-        search_entry_action, search_origin_from_page, set_queue_source, take_back_target,
-        take_pending_report, DetailEntry, PlayMode, PlayReport, Player, SearchBackAction,
-        SearchEntryAction, SearchOrigin,
+        commit_detail_navigation, cover_endpoint_variants, cover_url, detail_share_url,
+        filter_library_playlists, filter_library_tracks, home_preload_endpoints, lyric_index_at,
+        lyric_is_long, lyric_item_for_ui, manual_next_index, manual_prev_index, natural_next_index,
+        playlist_id_from_input, qr_countdown_text, qr_poll_should_continue, qr_retry_delay,
+        quality_label, search_back_action, search_entry_action, search_origin_from_page,
+        set_queue_source, take_back_target, take_pending_report, DetailEntry, PlayMode, PlayReport,
+        Player, SearchBackAction, SearchEntryAction, SearchOrigin,
     };
-    use crate::netease::{LyricLine, PlaylistDto, TrackDto};
+    use crate::netease::{HomeFeed, LyricLine, PlaylistDto, TrackDto};
     use std::sync::{Arc, Mutex};
 
     fn lyric(time: f64, text: &str) -> LyricLine {
@@ -8489,6 +8532,46 @@ mod tests {
             crate::cover_cache::file_name(&cover_url(source, 256), "png"),
             crate::cover_cache::file_name(&cover_url(source, 256), "png")
         );
+    }
+
+    #[test]
+    fn cover_preload_tries_other_cached_sizes_for_the_same_base() {
+        let source = "https://p1.music.126.net/a.jpg";
+        let requested = cover_url(source, 256);
+        let variants = cover_endpoint_variants(&requested);
+        assert_eq!(variants[0], requested);
+        assert!(variants.iter().any(|url| url.ends_with("param=500y500")));
+        assert!(variants.iter().any(|url| url.ends_with("param=120y120")));
+        assert_eq!(cover_endpoint_variants(""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn home_preload_covers_the_whole_recommendation_and_first_track_rows() {
+        let recommended = (0..30)
+            .map(|index| {
+                let mut playlist = test_playlist(&index.to_string(), "p", "c");
+                playlist.cover_url = format!("https://p1.music.126.net/{index}.jpg");
+                playlist
+            })
+            .collect::<Vec<_>>();
+        let recent = (0..20)
+            .map(|index| {
+                let mut track = test_track(&index.to_string(), "t", "a");
+                track.cover_url = format!("https://p1.music.126.net/r{index}.jpg");
+                track
+            })
+            .collect::<Vec<_>>();
+        let feed = HomeFeed {
+            recommended,
+            feature: None,
+            new_songs: Vec::new(),
+            daily: Vec::new(),
+            recent,
+            error: None,
+        };
+        let endpoints = home_preload_endpoints(&feed);
+        assert!(endpoints.contains(&cover_url(&feed.recommended[29].cover_url, 256)));
+        assert!(endpoints.contains(&cover_url(&feed.recent[19].cover_url, 256)));
     }
 
     #[test]

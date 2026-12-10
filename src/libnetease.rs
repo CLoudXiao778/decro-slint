@@ -602,6 +602,21 @@ fn value_i64(value: &Value) -> Option<i64> {
 /// comment in `vendor/libnetease/src/service/services.c`.
 pub fn login_refresh() -> Result<RefreshReport, String> {
     init();
+    let request_jar = cookie_header();
+    let names = crate::cookie_policy::cookie_names(&request_jar);
+    let csrf_len = crate::cookie_policy::cookie_value(&request_jar, "__csrf")
+        .map(str::len)
+        .unwrap_or(0);
+    let os = crate::cookie_policy::cookie_value(&request_jar, "os").unwrap_or("-");
+    let music_r_u = crate::cookie_policy::cookie_value(&request_jar, "MUSIC_R_U").is_some();
+    crate::logger::log(
+        "info",
+        "auth",
+        &format!(
+            "refresh request path=/weapi/login/token/refresh body=[csrf_token] cookie_names=[{}] csrf_len={csrf_len} os={os} music_r_u={music_r_u}",
+            names.join(",")
+        ),
+    );
     let resp = unsafe { ne_login_refresh() };
     let (code, http_status, err, body) = unsafe { take_resp_full(resp)? };
     if http_status == 0 && !err.is_empty() {

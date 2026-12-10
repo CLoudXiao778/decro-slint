@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -20,10 +20,12 @@ static CHECK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// heartbeat from retrying a dead token every 15 minutes; cleared by a new
 /// login or a successful restore.
 static SESSION_EXPIRED: AtomicBool = AtomicBool::new(false);
-/// A rejected refresh (bizCode=400) is usually a request-shape problem, not
-/// a transient network issue. Pause automatic refreshes until the next
-/// process start or a new login instead of retrying every heartbeat.
-static REFRESH_PAUSED: AtomicBool = AtomicBool::new(false);
+/// Consecutive rejected/transient refreshes and the next allowed attempt.
+/// A bizCode=400 is not a logout and must not pause refresh forever; it gets
+/// a 30 minute / 2 hour / 6 hour backoff instead.
+static REFRESH_FAILURES: AtomicU32 = AtomicU32::new(0);
+static REFRESH_BACKOFF_UNTIL: AtomicU64 = AtomicU64::new(0);
+const REFRESH_BACKOFF_STEPS_SECS: [u64; 3] = [30 * 60, 2 * 60 * 60, 6 * 60 * 60];
 /// Set when a background heartbeat recovers an account after the UI had
 /// already been told the session was unknown. The UI timer consumes this once
 /// and re-applies the logged-in state.
@@ -31,6 +33,28 @@ static SESSION_REVIVED: AtomicBool = AtomicBool::new(false);
 
 pub fn take_session_revived() -> bool {
     SESSION_REVIVED.swap(false, Ordering::Relaxed)
+}
+
+fn refresh_backoff_secs(failures: u32) -> u64 {
+    let index = failures.saturating_sub(1) as usize;
+    REFRESH_BACKOFF_STEPS_SECS[index.min(REFRESH_BACKOFF_STEPS_SECS.len() - 1)]
+}
+
+fn reset_refresh_backoff() {
+    REFRESH_FAILURES.store(0, Ordering::Relaxed);
+    REFRESH_BACKOFF_UNTIL.store(0, Ordering::Relaxed);
+}
+
+fn note_refresh_failure(reason: &str) {
+    let failures = REFRESH_FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
+    let wait = refresh_backoff_secs(failures);
+    let until = unix_seconds().saturating_add(wait);
+    REFRESH_BACKOFF_UNTIL.store(until, Ordering::Relaxed);
+    crate::logger::log(
+        "warn",
+        "auth",
+        &format!("refresh backoff failures={failures} wait={wait}s reason={reason}"),
+    );
 }
 
 // The log from 2026-12-02 showed a 12.4h-old refresh being skipped by the old
@@ -450,11 +474,15 @@ fn has_auth_cookie(cookies: &str) -> bool {
 }
 
 fn has_csrf_cookie(cookies: &str) -> bool {
+    has_cookie(cookies, "__csrf")
+}
+
+fn has_cookie(cookies: &str, expected: &str) -> bool {
     cookies.split(';').any(|part| {
         let Some((name, value)) = part.trim().split_once('=') else {
             return false;
         };
-        name.eq_ignore_ascii_case("__csrf") && !value.trim().is_empty()
+        name.eq_ignore_ascii_case(expected) && !value.trim().is_empty()
     })
 }
 
@@ -604,6 +632,83 @@ pub enum SessionRefresh {
     },
 }
 
+/// Apply verified refresh cookies to the C jar, Rust mirror and DPAPI file.
+fn persist_refreshed_cookies(state: &AppState, cookies: &str, reason: &str) -> bool {
+    if !has_auth_cookie(cookies) {
+        return false;
+    }
+    crate::libnetease::set_cookies(cookies);
+    crate::libnetease::clear_pending_set_cookies(reason);
+    state.set_cookies(Some(cookies.to_string()));
+    match save_cookies(cookies) {
+        Ok(()) => true,
+        Err(error) => {
+            crate::logger::log(
+                "warn",
+                "auth",
+                &format!("{reason} cookie save failed: {error}"),
+            );
+            false
+        }
+    }
+}
+
+/// QR-login cookies do not always carry `MUSIC_R_U`, and NetEase rejects the
+/// token-refresh endpoint with `bizCode=400` when it is missing. A plain web
+/// request still rotates `MUSIC_U`/`__csrf` through Set-Cookie and is the
+/// fallback used by the Tauri build. Keep the same epoch and filtering rules
+/// as every other direct response.
+async fn refresh_web_session(
+    state: &AppState,
+    before: &str,
+    epoch: u64,
+) -> Result<(String, bool), String> {
+    let request_epoch = crate::state::cookie_epoch();
+    let response = state
+        .api
+        .get(API_BASE)
+        .header(reqwest::header::COOKIE, before)
+        .header(reqwest::header::REFERER, format!("{API_BASE}/"))
+        .send()
+        .await
+        .map_err(|e| format!("网页续期请求失败: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("网页续期返回 HTTP {}", response.status()));
+    }
+    let raw = response
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !raw.is_empty() {
+        let filtered = crate::libnetease::filter_response_set_cookies(
+            &raw,
+            "web-refresh",
+            true,
+            request_epoch,
+        );
+        if crate::libnetease::apply_filtered_response_cookies(
+            &filtered,
+            "web-refresh",
+            request_epoch,
+        ) {
+            let merge_epoch = crate::state::cookie_epoch();
+            state.merge_set_cookie(&filtered.kept, "web-refresh", merge_epoch);
+        }
+    }
+    if state.session_epoch() != epoch {
+        return Err("网页续期期间登录状态已变化".to_string());
+    }
+    let after = current_cookies(state);
+    if !has_auth_cookie(&after) {
+        return Err("网页续期后没有可用的登录 cookie".to_string());
+    }
+    Ok((after.clone(), after != before))
+}
+
 /// Renew the login token. Failures are classified so a network blip or a
 /// `bizCode=400` parameter problem never looks like a real logout.
 pub async fn refresh_session(state: &AppState) -> SessionRefresh {
@@ -616,15 +721,78 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
         crate::logger::log("debug", "auth", "refresh skipped: no auth cookie");
         return SessionRefresh::Skipped;
     }
+    let now = unix_seconds();
+    let backoff_until = REFRESH_BACKOFF_UNTIL.load(Ordering::Relaxed);
+    if REFRESH_FAILURES.load(Ordering::Relaxed) > 0 && backoff_until > now {
+        crate::logger::log(
+            "debug",
+            "auth",
+            &format!(
+                "refresh skipped: backoff remaining={}s failures={}",
+                backoff_until.saturating_sub(now),
+                REFRESH_FAILURES.load(Ordering::Relaxed)
+            ),
+        );
+        return SessionRefresh::Skipped;
+    }
     // Record the attempt before the network call: a rejected/transient
     // refresh must not be retried every heartbeat.
     mark_refresh_attempt();
     let epoch = state.session_epoch();
+    let has_music_r_u = has_cookie(&before, "MUSIC_R_U");
     crate::logger::log(
         "info",
         "auth",
-        &format!("refresh start {}", cookie_summary(&before)),
+        &format!(
+            "refresh start has_music_r_u={has_music_r_u} {}",
+            cookie_summary(&before)
+        ),
     );
+    if !has_music_r_u {
+        // QR-login cookies usually have no MUSIC_R_U. Sending the token
+        // refresh anyway produces a guaranteed bizCode=400, so refresh the
+        // web session and pick up whatever Set-Cookie rotates.
+        crate::logger::log(
+            "info",
+            "auth",
+            "refresh path=web-session reason=no-music-r-u",
+        );
+        return match refresh_web_session(state, &before, epoch).await {
+            Ok((after, true)) => {
+                let persisted = persist_refreshed_cookies(state, &after, "refresh-web-ok");
+                reset_refresh_backoff();
+                crate::logger::log(
+                    "info",
+                    "auth",
+                    &format!(
+                        "refresh ok path=web-session persisted={persisted} {}",
+                        cookie_summary(&after)
+                    ),
+                );
+                SessionRefresh::Ok {
+                    rotated: true,
+                    biz_code: None,
+                }
+            }
+            Ok((_after, false)) => {
+                note_refresh_failure("web-session-no-rotation");
+                SessionRefresh::Failed {
+                    code: 200,
+                    biz_code: None,
+                    message: "网页续期未返回新的登录 cookie".to_string(),
+                }
+            }
+            Err(error) => {
+                note_refresh_failure("web-session-error");
+                crate::logger::log(
+                    "warn",
+                    "auth",
+                    &format!("refresh path=web-session failed: {error}"),
+                );
+                SessionRefresh::Transient { message: error }
+            }
+        };
+    }
     let report = match tokio::task::spawn_blocking(crate::libnetease::login_refresh).await {
         Ok(Ok(report)) => report,
         Ok(Err(error)) => {
@@ -753,7 +921,6 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
             }
         }
         RefreshClass::Failed => {
-            REFRESH_PAUSED.store(true, Ordering::Relaxed);
             crate::logger::log(
                 "warn",
                 "auth",
@@ -762,6 +929,54 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
                     report.code, report.biz_code
                 ),
             );
+            // The token endpoint may still have rotated a cookie before
+            // rejecting the request. Persist that first, then try the web
+            // session refresh before entering the backoff.
+            let live = current_cookies(state);
+            if live != before && has_auth_cookie(&live) {
+                let persisted =
+                    persist_refreshed_cookies(state, &live, "refresh-rejected-rotation");
+                crate::logger::log(
+                    "info",
+                    "auth",
+                    &format!("refresh rejected but rotated cookies persisted={persisted}"),
+                );
+            }
+            let fallback = current_cookies(state);
+            let fallback = if has_auth_cookie(&fallback) {
+                fallback
+            } else {
+                before.clone()
+            };
+            match refresh_web_session(state, &fallback, epoch).await {
+                Ok((after, true)) => {
+                    let persisted = persist_refreshed_cookies(state, &after, "refresh-web-ok");
+                    reset_refresh_backoff();
+                    crate::logger::log(
+                        "info",
+                        "auth",
+                        &format!(
+                            "refresh ok path=web-fallback persisted={persisted} {}",
+                            cookie_summary(&after)
+                        ),
+                    );
+                    return SessionRefresh::Ok {
+                        rotated: true,
+                        biz_code: None,
+                    };
+                }
+                Ok((_after, false)) => {
+                    note_refresh_failure("token-rejected-web-unchanged");
+                }
+                Err(error) => {
+                    crate::logger::log(
+                        "warn",
+                        "auth",
+                        &format!("refresh path=web-fallback failed: {error}"),
+                    );
+                    note_refresh_failure("token-rejected-web-error");
+                }
+            }
             return SessionRefresh::Failed {
                 code: report.code,
                 biz_code: report.biz_code,
@@ -777,6 +992,7 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
                     report.http_status, report.code
                 ),
             );
+            note_refresh_failure("transient");
             return SessionRefresh::Transient { message };
         }
     }
@@ -804,35 +1020,18 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
     }
     let rotated = cookies != before;
     SESSION_EXPIRED.store(false, Ordering::Relaxed);
-    REFRESH_PAUSED.store(false, Ordering::Relaxed);
+    reset_refresh_backoff();
     // Keep the C jar, Rust mirror and DPAPI file on the same verified value.
     // Discard pending lines from the previous cookie epoch first.
-    crate::libnetease::set_cookies(&cookies);
-    crate::libnetease::clear_pending_set_cookies("refresh-ok");
-    state.set_cookies(Some(cookies.clone()));
-    let persisted = match save_cookies(&cookies) {
-        Ok(()) => {
-            crate::logger::log(
-                "info",
-                "auth",
-                &format!(
-                    "refresh ok persisted rotated={rotated} {}",
-                    cookie_summary(&cookies)
-                ),
-            );
-            true
-        }
-        Err(error) => {
-            // Keep the renewed token in memory, but do not advance the
-            // 6h marker: the next heartbeat will retry the save.
-            crate::logger::log(
-                "warn",
-                "auth",
-                &format!("refresh ok but cookie save failed: {error}"),
-            );
-            false
-        }
-    };
+    let persisted = persist_refreshed_cookies(state, &cookies, "refresh-ok");
+    crate::logger::log(
+        "info",
+        "auth",
+        &format!(
+            "refresh ok persisted={persisted} rotated={rotated} {}",
+            cookie_summary(&cookies)
+        ),
+    );
     crate::logger::log(
         "info",
         "auth",
@@ -847,18 +1046,36 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
 /// Refresh at most once per 6h. Called at startup, after a heartbeat, and
 /// from the window-restore path.
 pub async fn refresh_if_due(state: &AppState) -> SessionRefresh {
-    if SESSION_EXPIRED.load(Ordering::Relaxed) || REFRESH_PAUSED.load(Ordering::Relaxed) {
+    if SESSION_EXPIRED.load(Ordering::Relaxed) {
         return SessionRefresh::Skipped;
     }
     let cookies = current_cookies(state);
     if !has_auth_cookie(&cookies) {
         return SessionRefresh::Skipped;
     }
-    if let Some(last) = last_refresh_unix() {
-        let age = unix_seconds().saturating_sub(last);
-        if age < REFRESH_INTERVAL_SECS {
-            crate::logger::log("debug", "auth", &format!("refresh not due age={age}s"));
-            return SessionRefresh::Skipped;
+    let now = unix_seconds();
+    let failures = REFRESH_FAILURES.load(Ordering::Relaxed);
+    let backoff_until = REFRESH_BACKOFF_UNTIL.load(Ordering::Relaxed);
+    if failures > 0 && backoff_until > now {
+        crate::logger::log(
+            "debug",
+            "auth",
+            &format!(
+                "refresh not due backoff={}s failures={failures}",
+                backoff_until.saturating_sub(now)
+            ),
+        );
+        return SessionRefresh::Skipped;
+    }
+    // A failed attempt keeps its own shorter backoff. Only a clean streak
+    // uses the normal 6h interval.
+    if failures == 0 {
+        if let Some(last) = last_refresh_unix() {
+            let age = now.saturating_sub(last);
+            if age < REFRESH_INTERVAL_SECS {
+                crate::logger::log("debug", "auth", &format!("refresh not due age={age}s"));
+                return SessionRefresh::Skipped;
+            }
         }
     }
     refresh_session(state).await
@@ -976,11 +1193,16 @@ pub async fn maintain_session(state: &AppState) {
             if state.session_epoch() != epoch {
                 return;
             }
-            if REFRESH_PAUSED.load(Ordering::Relaxed) {
+            let now = unix_seconds();
+            let backoff_until = REFRESH_BACKOFF_UNTIL.load(Ordering::Relaxed);
+            if REFRESH_FAILURES.load(Ordering::Relaxed) > 0 && backoff_until > now {
                 crate::logger::log(
-                    "warn",
+                    "debug",
                     "auth",
-                    "heartbeat account=null but refresh is paused; waiting for a new login",
+                    &format!(
+                        "heartbeat account=null; refresh backoff={}s",
+                        backoff_until.saturating_sub(now)
+                    ),
                 );
                 return;
             }
@@ -996,11 +1218,17 @@ pub async fn maintain_session(state: &AppState) {
                         ),
                     );
                     match verify_session(state).await {
-                        Ok(Some(account)) => crate::logger::log(
-                            "info",
-                            "auth",
-                            &format!("session recovered user_id={}", account.user_id),
-                        ),
+                        Ok(Some(account)) => {
+                            crate::logger::log(
+                                "info",
+                                "auth",
+                                &format!("session recovered user_id={}", account.user_id),
+                            );
+                            save_cached_account(&account);
+                            let live = current_cookies(state);
+                            state.set_session(Some(live), Some(account));
+                            SESSION_REVIVED.store(true, Ordering::Relaxed);
+                        }
                         Ok(None) => {
                             crate::logger::log("warn", "auth", "session still invalid after refresh")
                         }
@@ -1100,7 +1328,7 @@ pub fn current_session_status(state: &AppState) -> SessionStatus {
     let account = state.account();
     let status = resolve_status_after_race(
         account,
-        live.as_deref(),
+        Some(live.as_str()),
         SESSION_EXPIRED.load(Ordering::Relaxed),
     );
     if matches!(status, SessionStatus::LoggedIn(_)) {
@@ -1172,14 +1400,17 @@ pub fn diagnostic_text(state: &AppState) -> String {
             .unwrap_or("none")
     ));
     out.push_str(&format!("cookies={}\n", cookie_summary(&cookies)));
+    let now = unix_seconds();
     out.push_str(&format!(
-        "expired={} refresh_paused={} cookie_epoch={} cookie_auth={}\n",
+        "expired={} refresh_failures={} refresh_backoff={}s cookie_epoch={} cookie_auth={}\n",
         SESSION_EXPIRED.load(Ordering::Relaxed),
-        REFRESH_PAUSED.load(Ordering::Relaxed),
+        REFRESH_FAILURES.load(Ordering::Relaxed),
+        REFRESH_BACKOFF_UNTIL
+            .load(Ordering::Relaxed)
+            .saturating_sub(now),
         crate::state::cookie_epoch(),
         crate::state::cookie_session_authenticated()
     ));
-    let now = unix_seconds();
     out.push_str(&format!(
         "last_refresh={}\n",
         last_refresh_unix()
@@ -1298,7 +1529,7 @@ pub async fn qr_login_poll(state: &AppState, key: String) -> Result<QrPoll, Stri
         let _ = save_cookies(&cookies);
         mark_refresh_attempt();
         SESSION_EXPIRED.store(false, Ordering::Relaxed);
-        REFRESH_PAUSED.store(false, Ordering::Relaxed);
+        reset_refresh_backoff();
         if account.user_id.is_empty() {
             clear_cached_account();
             crate::logger::log(
@@ -1373,7 +1604,7 @@ pub async fn import_cookie(state: &AppState, cookie: String) -> Result<Account, 
     let _ = save_cookies(&persisted);
     mark_refresh_attempt();
     SESSION_EXPIRED.store(false, Ordering::Relaxed);
-    REFRESH_PAUSED.store(false, Ordering::Relaxed);
+    reset_refresh_backoff();
     crate::logger::log(
         "info",
         "auth",
@@ -1567,7 +1798,7 @@ fn finish_restore(
         return status_after_session_change(state);
     }
     SESSION_EXPIRED.store(false, Ordering::Relaxed);
-    REFRESH_PAUSED.store(false, Ordering::Relaxed);
+    reset_refresh_backoff();
     // Save the live jar, not the file contents: the C layer may have added a
     // stable sDeviceId (notably for sessions imported before that was fixed).
     let jar_cookies = crate::libnetease::cookie_header();
@@ -1628,7 +1859,7 @@ pub async fn logout(state: &AppState) -> Result<(), String> {
     crate::libnetease::clear_cookies();
     state.set_session(None, None);
     SESSION_EXPIRED.store(false, Ordering::Relaxed);
-    REFRESH_PAUSED.store(false, Ordering::Relaxed);
+    reset_refresh_backoff();
     crate::logger::log("info", "auth", "logout completed");
     file_result
 }
@@ -1669,8 +1900,9 @@ pub fn persist_state_cookies(state: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_refresh, classify_restore_outcome, cookie_summary, expire_allowed,
-        normalize_cookie_input, resolve_status_after_race, RefreshClass, SessionStatus,
+        classify_refresh, classify_restore_outcome, cookie_summary, expire_allowed, has_cookie,
+        normalize_cookie_input, refresh_backoff_secs, resolve_status_after_race, RefreshClass,
+        SessionStatus,
     };
     use crate::state::Account;
 
@@ -1700,6 +1932,22 @@ mod tests {
         assert!(expire_allowed(9, 9));
         assert!(!expire_allowed(10, 9));
         assert!(!expire_allowed(0, 9));
+    }
+
+    #[test]
+    fn refresh_backoff_grows_then_caps_at_six_hours() {
+        assert_eq!(refresh_backoff_secs(1), 30 * 60);
+        assert_eq!(refresh_backoff_secs(2), 2 * 60 * 60);
+        assert_eq!(refresh_backoff_secs(3), 6 * 60 * 60);
+        assert_eq!(refresh_backoff_secs(99), 6 * 60 * 60);
+    }
+
+    #[test]
+    fn refresh_capability_detection_uses_named_cookies() {
+        assert!(has_cookie("MUSIC_U=u; MUSIC_R_U=r", "music_r_u"));
+        assert!(has_cookie("MUSIC_U=u; __csrf=c", "__csrf"));
+        assert!(!has_cookie("MUSIC_U=u; MUSIC_R_U=", "MUSIC_R_U"));
+        assert!(!has_cookie("MUSIC_U=u", "MUSIC_R_U"));
     }
 
     #[test]
