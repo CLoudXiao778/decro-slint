@@ -1480,6 +1480,12 @@ async fn load_lyric_covers(
             let Ok(_permit) = semaphore.acquire_owned().await else {
                 return None;
             };
+            if let Some(path) = cover_endpoint_variants(&endpoint)
+                .into_iter()
+                .find_map(|candidate| cover_cache::cached_path(&candidate))
+            {
+                return Some((index, track_id, path));
+            }
             tokio::time::timeout(Duration::from_secs(8), fetch_cover(&state, endpoint))
                 .await
                 .ok()
