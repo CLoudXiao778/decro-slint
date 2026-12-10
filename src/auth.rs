@@ -670,13 +670,33 @@ fn web_refresh_is_success(
 }
 
 /// Apply verified refresh cookies to the C jar, Rust mirror and DPAPI file.
-fn persist_refreshed_cookies(state: &AppState, cookies: &str, reason: &str) -> bool {
-    if !has_auth_cookie(cookies) {
+/// The session epoch is checked again immediately before the DPAPI write so a
+/// concurrent login cannot be overwritten by a stale refresh result.
+fn persist_refreshed_cookies(
+    state: &AppState,
+    cookies: &str,
+    reason: &str,
+    expected_session_epoch: u64,
+) -> bool {
+    if !has_auth_cookie(cookies) || state.session_epoch() != expected_session_epoch {
+        crate::logger::log(
+            "info",
+            "auth",
+            &format!("{reason} cookies discarded: session changed"),
+        );
         return false;
     }
     crate::libnetease::set_cookies(cookies);
     crate::libnetease::clear_pending_set_cookies(reason);
     state.set_cookies(Some(cookies.to_string()));
+    if state.session_epoch() != expected_session_epoch {
+        crate::logger::log(
+            "info",
+            "auth",
+            &format!("{reason} persistence skipped: session changed"),
+        );
+        return false;
+    }
     match save_cookies(cookies) {
         Ok(()) => true,
         Err(error) => {
@@ -774,11 +794,18 @@ async fn refresh_web_session(
     }
     let merge_epoch = crate::state::cookie_epoch();
     if !state.merge_set_cookie(&filtered.kept, "web-refresh", merge_epoch) {
-        rollback_refreshed_cookies(state, before);
-        return Err("网页续期合并失败".to_string());
+        // A concurrent login/expire owns the state now; never roll it back.
+        return Err("网页续期合并期间登录状态已变化".to_string());
     }
+    let stable_cookie_epoch = crate::state::cookie_epoch();
     let after = current_cookies(state);
-    if crate::cookie_policy::auth_cookie_fingerprints(&after) == before_auth {
+    if state.session_epoch() != epoch || crate::state::cookie_epoch() != stable_cookie_epoch {
+        // Another auth rotation won; do not overwrite it with `before`.
+        return Err("网页续期期间 cookie 已变化".to_string());
+    }
+    if !has_auth_cookie(&after)
+        || crate::cookie_policy::auth_cookie_fingerprints(&after) == before_auth
+    {
         rollback_refreshed_cookies(state, before);
         return Ok((before.to_string(), false));
     }
@@ -843,7 +870,13 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
         );
         return match refresh_web_session(state, &before, epoch).await {
             Ok((after, true)) => {
-                let persisted = persist_refreshed_cookies(state, &after, "refresh-web-ok");
+                if state.session_epoch() != epoch {
+                    return SessionRefresh::Skipped;
+                }
+                let persisted = persist_refreshed_cookies(state, &after, "refresh-web-ok", epoch);
+                if state.session_epoch() != epoch {
+                    return SessionRefresh::Skipped;
+                }
                 reset_refresh_backoff();
                 crate::logger::log(
                     "info",
@@ -1030,7 +1063,7 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
             let live = current_cookies(state);
             if live != before && has_auth_cookie(&live) {
                 let persisted =
-                    persist_refreshed_cookies(state, &live, "refresh-rejected-rotation");
+                    persist_refreshed_cookies(state, &live, "refresh-rejected-rotation", epoch);
                 crate::logger::log(
                     "info",
                     "auth",
@@ -1045,7 +1078,14 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
             };
             match refresh_web_session(state, &fallback, epoch).await {
                 Ok((after, true)) => {
-                    let persisted = persist_refreshed_cookies(state, &after, "refresh-web-ok");
+                    if state.session_epoch() != epoch {
+                        return SessionRefresh::Skipped;
+                    }
+                    let persisted =
+                        persist_refreshed_cookies(state, &after, "refresh-web-ok", epoch);
+                    if state.session_epoch() != epoch {
+                        return SessionRefresh::Skipped;
+                    }
                     reset_refresh_backoff();
                     crate::logger::log(
                         "info",
@@ -1117,11 +1157,17 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
         return SessionRefresh::Skipped;
     }
     let rotated = cookies != before;
+    if state.session_epoch() != epoch {
+        return SessionRefresh::Skipped;
+    }
     SESSION_EXPIRED.store(false, Ordering::Relaxed);
-    reset_refresh_backoff();
     // Keep the C jar, Rust mirror and DPAPI file on the same verified value.
     // Discard pending lines from the previous cookie epoch first.
-    let persisted = persist_refreshed_cookies(state, &cookies, "refresh-ok");
+    let persisted = persist_refreshed_cookies(state, &cookies, "refresh-ok", epoch);
+    if state.session_epoch() != epoch {
+        return SessionRefresh::Skipped;
+    }
+    reset_refresh_backoff();
     crate::logger::log(
         "info",
         "auth",
