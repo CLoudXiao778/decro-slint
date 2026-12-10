@@ -80,7 +80,7 @@ pub struct SearchData {
     pub error: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LyricSearchDto {
     pub track: TrackDto,

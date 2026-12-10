@@ -8704,7 +8704,7 @@ mod tests {
         let mut covers = CoverImages::new();
         covers.insert(endpoint, SharedPixelBuffer::<Rgba8Pixel>::new(1, 1));
         let with_cover = playlist_items_with_covers(&[playlist], PlaylistTarget::Search, &covers);
-        assert!(with_cover[0].cover.width > 0);
+        assert!(with_cover[0].cover.to_rgba8().is_some());
     }
 
     #[test]
