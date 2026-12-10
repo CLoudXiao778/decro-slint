@@ -24,6 +24,14 @@ static SESSION_EXPIRED: AtomicBool = AtomicBool::new(false);
 /// a transient network issue. Pause automatic refreshes until the next
 /// process start or a new login instead of retrying every heartbeat.
 static REFRESH_PAUSED: AtomicBool = AtomicBool::new(false);
+/// Set when a background heartbeat recovers an account after the UI had
+/// already been told the session was unknown. The UI timer consumes this once
+/// and re-applies the logged-in state.
+static SESSION_REVIVED: AtomicBool = AtomicBool::new(false);
+
+pub fn take_session_revived() -> bool {
+    SESSION_REVIVED.swap(false, Ordering::Relaxed)
+}
 
 // The log from 2026-12-02 showed a 12.4h-old refresh being skipped by the old
 // 24h interval, followed by a 301 ten minutes later. Six hours keeps the
@@ -402,6 +410,17 @@ fn normalize_cookie_input(raw: &str) -> Result<String, String> {
 }
 
 pub async fn qr_login_start(state: &AppState) -> Result<QrStart, String> {
+    if let Some(account) = logged_in_account(state) {
+        crate::logger::log(
+            "info",
+            "auth",
+            &format!(
+                "qr start skipped: already logged in user_id={}",
+                account.user_id
+            ),
+        );
+        return Err("当前已是登录状态，无需扫码".to_string());
+    }
     let _guard = state.qr_poll_lock.lock().await;
     let (unikey, qr_url) = tokio::task::spawn_blocking(crate::libnetease::qr_start)
         .await
@@ -884,6 +903,16 @@ pub async fn verify_session(state: &AppState) -> Result<Option<Account>, String>
 /// a refresh when the server explicitly returns no account. A transient
 /// network error leaves the session untouched.
 pub async fn maintain_session(state: &AppState) {
+    // Do not race the startup restore: it is already checking the same
+    // cookies, and an uncoordinated set_session would invalidate its epoch.
+    let Ok(_restore_guard) = state.auth_restore_lock.try_lock() else {
+        crate::logger::log(
+            "debug",
+            "auth",
+            "heartbeat skipped: startup restore is still running",
+        );
+        return;
+    };
     if SESSION_EXPIRED.load(Ordering::Relaxed) {
         return;
     }
@@ -905,6 +934,9 @@ pub async fn maintain_session(state: &AppState) {
                     live
                 };
                 state.set_session(Some(kept), Some(account));
+                // The startup UI may already have reported Unknown; ask the
+                // main timer to re-apply the recovered account once.
+                SESSION_REVIVED.store(true, Ordering::Relaxed);
             }
             Ok(None) => {}
             Err(error) => {
@@ -931,6 +963,7 @@ pub async fn maintain_session(state: &AppState) {
             if current_id.as_deref() != Some(account.user_id.as_str()) {
                 save_cached_account(&account);
                 state.set_session(Some(current_cookies(state)), Some(account.clone()));
+                SESSION_REVIVED.store(true, Ordering::Relaxed);
             }
             crate::logger::log(
                 "debug",
@@ -1023,6 +1056,61 @@ pub async fn maintain_session(state: &AppState) {
 /// prompt; it must not be treated as a transient network error.
 pub fn session_expired() -> bool {
     SESSION_EXPIRED.load(Ordering::Relaxed)
+}
+
+/// The account and cookie jar currently represent a usable session. This is
+/// deliberately synchronous: UI callbacks use it to avoid opening the QR
+/// dialog when the network layer is already authenticated.
+pub fn logged_in_account(state: &AppState) -> Option<Account> {
+    if SESSION_EXPIRED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let account = state.account()?;
+    let cookies = current_cookies(state);
+    has_auth_cookie(&cookies).then_some(account)
+}
+
+/// Decide what to tell the UI when a restore was superseded by another
+/// session transition. An epoch change is not proof of logout: if a heartbeat
+/// or a new login has already installed a valid account, use that state.
+fn resolve_status_after_race(
+    account: Option<Account>,
+    live_cookies: Option<&str>,
+    expired: bool,
+) -> SessionStatus {
+    if expired {
+        return SessionStatus::LoggedOut;
+    }
+    let has_live_auth = live_cookies.is_some_and(has_auth_cookie);
+    if let Some(account) = account {
+        if has_live_auth {
+            return SessionStatus::LoggedIn(account);
+        }
+    }
+    if !has_live_auth {
+        return SessionStatus::LoggedOut;
+    }
+    SessionStatus::Unknown
+}
+
+/// Re-read the current in-memory session after an epoch race. Never reports
+/// `Unknown` when an account and auth cookie are already present.
+pub fn current_session_status(state: &AppState) -> SessionStatus {
+    let live = current_cookies(state);
+    let account = state.account();
+    let status = resolve_status_after_race(
+        account,
+        live.as_deref(),
+        SESSION_EXPIRED.load(Ordering::Relaxed),
+    );
+    if matches!(status, SessionStatus::LoggedIn(_)) {
+        crate::logger::log("info", "auth", "session rechecked: using current account");
+    }
+    status
+}
+
+fn status_after_session_change(state: &AppState) -> SessionStatus {
+    current_session_status(state)
 }
 
 fn expire_allowed(current_epoch: u64, expected_epoch: u64) -> bool {
@@ -1301,15 +1389,17 @@ pub async fn import_cookie(state: &AppState, cookie: String) -> Result<Account, 
 }
 
 pub async fn auth_status(state: &AppState) -> SessionStatus {
-    if let Some(account) = state.account() {
-        if state.cookie_header().is_some() {
-            crate::logger::log(
-                "debug",
-                "auth",
-                &format!("restore cached user_id={}", account.user_id),
-            );
-            return SessionStatus::LoggedIn(account);
-        }
+    // The startup restore owns the session transition until it finishes.
+    // Window-restore and 15-minute heartbeats use try_lock and stand down
+    // instead of racing this check with their own set_session.
+    let _restore_guard = state.auth_restore_lock.lock().await;
+    if let Some(account) = logged_in_account(state) {
+        crate::logger::log(
+            "debug",
+            "auth",
+            &format!("restore cached user_id={}", account.user_id),
+        );
+        return SessionStatus::LoggedIn(account);
     }
 
     let Some(cookies) = load_cookies() else {
@@ -1400,7 +1490,7 @@ pub async fn auth_status(state: &AppState) -> SessionStatus {
                             ),
                         );
                         if state.session_epoch() != epoch {
-                            return SessionStatus::Unknown;
+                            return status_after_session_change(state);
                         }
                         return offline_status(state, refreshed);
                     }
@@ -1427,7 +1517,7 @@ pub async fn auth_status(state: &AppState) -> SessionStatus {
                     // not proof that the credentials are dead. Keep them and
                     // show the offline state.
                     if state.session_epoch() != epoch {
-                        return SessionStatus::Unknown;
+                        return status_after_session_change(state);
                     }
                     let live = current_cookies(state);
                     let kept = if live.trim().is_empty() {
@@ -1445,7 +1535,7 @@ pub async fn auth_status(state: &AppState) -> SessionStatus {
 
     let outcome = Err(last_error.unwrap_or_else(|| "读取账号信息失败".to_string()));
     if state.session_epoch() != epoch {
-        return SessionStatus::Unknown;
+        return status_after_session_change(state);
     }
     match classify_restore_outcome(true, &outcome) {
         SessionStatus::Offline(account) => {
@@ -1474,7 +1564,7 @@ fn finish_restore(
 ) -> SessionStatus {
     if state.session_epoch() != epoch {
         crate::logger::log("info", "auth", "restore discarded: session changed");
-        return SessionStatus::Unknown;
+        return status_after_session_change(state);
     }
     SESSION_EXPIRED.store(false, Ordering::Relaxed);
     REFRESH_PAUSED.store(false, Ordering::Relaxed);
@@ -1580,7 +1670,7 @@ pub fn persist_state_cookies(state: &AppState) {
 mod tests {
     use super::{
         classify_refresh, classify_restore_outcome, cookie_summary, expire_allowed,
-        normalize_cookie_input, RefreshClass, SessionStatus,
+        normalize_cookie_input, resolve_status_after_race, RefreshClass, SessionStatus,
     };
     use crate::state::Account;
 
@@ -1610,6 +1700,37 @@ mod tests {
         assert!(expire_allowed(9, 9));
         assert!(!expire_allowed(10, 9));
         assert!(!expire_allowed(0, 9));
+    }
+
+    #[test]
+    fn restore_race_prefers_account_and_auth_cookie() {
+        let status =
+            resolve_status_after_race(Some(account()), Some("MUSIC_U=secret; __csrf=csrf"), false);
+        assert!(matches!(status, SessionStatus::LoggedIn(ref account) if account.user_id == "42"));
+    }
+
+    #[test]
+    fn restore_race_without_live_auth_cookie_is_logged_out() {
+        assert!(matches!(
+            resolve_status_after_race(Some(account()), None, false),
+            SessionStatus::LoggedOut
+        ));
+        assert!(matches!(
+            resolve_status_after_race(Some(account()), Some("__csrf=only"), false),
+            SessionStatus::LoggedOut
+        ));
+    }
+
+    #[test]
+    fn restore_race_keeps_unknown_only_while_an_auth_cookie_has_no_account() {
+        assert!(matches!(
+            resolve_status_after_race(None, Some("MUSIC_U=secret"), false),
+            SessionStatus::Unknown
+        ));
+        assert!(matches!(
+            resolve_status_after_race(Some(account()), Some("MUSIC_U=secret"), true),
+            SessionStatus::LoggedOut
+        ));
     }
 
     #[test]

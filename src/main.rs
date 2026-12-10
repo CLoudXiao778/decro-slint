@@ -4445,6 +4445,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut handled = false;
         let timer = Timer::default();
         timer.start(TimerMode::Repeated, Duration::from_secs(1), move || {
+            // A heartbeat may recover an account after the startup restore
+            // returned Unknown. Re-apply that account instead of leaving the
+            // UI on the "login" screen while every request is authenticated.
+            if auth::take_session_revived() {
+                if let Some(account) = auth::logged_in_account(&state) {
+                    let was_logged_in = weak.upgrade().is_some_and(|ui| ui.get_logged_in());
+                    update_ui(&weak, move |ui| {
+                        ui.set_logged_in(true);
+                        ui.set_login_open(false);
+                        let initial = initial_for(&account.nickname);
+                        ui.set_account_name(account.nickname.into());
+                        ui.set_account_id(account.user_id.into());
+                        ui.set_account_initial(initial.into());
+                        ui.set_status_text("登录状态已恢复".into());
+                    });
+                    if !was_logged_in {
+                        load_home(&runtime, state.clone(), weak.clone(), catalog.clone());
+                        load_library(&runtime, state.clone(), weak.clone(), catalog.clone());
+                    }
+                }
+            }
             if !auth::session_expired() {
                 handled = false;
                 return;
@@ -4827,6 +4848,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let weak = weak.clone();
             let catalog = catalog.clone();
             let qr_generation = qr_generation.clone();
+            // Clicking "登录" while the network layer already has a valid
+            // session must not hit the QR endpoint (which can answer -462 and
+            // leave the user stuck on the login screen).
+            if let Some(account) = auth::logged_in_account(&state) {
+                qr_generation.fetch_add(1, Ordering::Relaxed);
+                update_ui(&weak, move |ui| {
+                    ui.set_logged_in(true);
+                    ui.set_login_open(false);
+                    let initial = initial_for(&account.nickname);
+                    ui.set_account_name(account.nickname.into());
+                    ui.set_account_id(account.user_id.into());
+                    ui.set_account_initial(initial.into());
+                    ui.set_status_text("当前已是登录状态".into());
+                });
+                load_home(&task_runtime, state.clone(), weak.clone(), catalog.clone());
+                load_library(&task_runtime, state.clone(), weak.clone(), catalog);
+                return;
+            }
             let request = qr_generation.fetch_add(1, Ordering::Relaxed) + 1;
             runtime.spawn(async move {
                 match auth::qr_login_start(&state).await {
@@ -4954,7 +4993,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     Err(error) => {
-                        update_ui(&weak, move |ui| ui.set_status_text(error.into()));
+                        // -462 can mean "already logged in" as well as a
+                        // risk-control challenge. If the live session is
+                        // valid, close the dialog and refresh instead of
+                        // leaving the user on an unusable login screen.
+                        if let Some(account) = auth::logged_in_account(&state) {
+                            update_ui(&weak, move |ui| {
+                                ui.set_logged_in(true);
+                                ui.set_login_open(false);
+                                let initial = initial_for(&account.nickname);
+                                ui.set_account_name(account.nickname.into());
+                                ui.set_account_id(account.user_id.into());
+                                ui.set_account_initial(initial.into());
+                                ui.set_status_text("当前已是登录状态".into());
+                            });
+                            load_home(&task_runtime, state.clone(), weak.clone(), catalog.clone());
+                            load_library(&task_runtime, state.clone(), weak.clone(), catalog);
+                        } else {
+                            update_ui(&weak, move |ui| ui.set_status_text(error.into()));
+                        }
                     }
                 }
             });
@@ -8336,10 +8393,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     load_home(&task_runtime, state.clone(), weak.clone(), catalog.clone());
                 }
                 auth::SessionStatus::Unknown => {
-                    update_ui(&weak, move |ui| {
-                        ui.set_login_open(false);
-                        ui.set_status_text("登录状态已变化，请稍后重试".into());
-                    });
+                    // An epoch change is not a logout. Re-read the in-memory
+                    // session first; a heartbeat may already have installed
+                    // the account while the restore was finishing.
+                    match auth::current_session_status(&state) {
+                        auth::SessionStatus::LoggedIn(account) => {
+                            update_ui(&weak, move |ui| {
+                                ui.set_logged_in(true);
+                                ui.set_login_open(false);
+                                let initial = initial_for(&account.nickname);
+                                ui.set_account_name(account.nickname.into());
+                                ui.set_account_id(account.user_id.into());
+                                ui.set_account_initial(initial.into());
+                                ui.set_status_text("登录状态已恢复".into());
+                            });
+                            load_home(&task_runtime, state.clone(), weak.clone(), catalog.clone());
+                            load_library(&task_runtime, state.clone(), weak.clone(), catalog);
+                        }
+                        auth::SessionStatus::LoggedOut => {
+                            update_ui(&weak, move |ui| {
+                                ui.set_login_open(true);
+                                ui.set_status_text("登录已过期，请重新扫码".into());
+                                ui.invoke_refresh_qr();
+                            });
+                            load_home(&task_runtime, state.clone(), weak.clone(), catalog.clone());
+                        }
+                        _ => {
+                            update_ui(&weak, move |ui| {
+                                ui.set_login_open(false);
+                                ui.set_status_text("正在重新检查登录状态…".into());
+                            });
+                            let state = state.clone();
+                            runtime.spawn(async move {
+                                auth::maintain_session(&state).await;
+                            });
+                        }
+                    }
                 }
             }
         });

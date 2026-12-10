@@ -72,6 +72,10 @@ pub struct AppState {
     pub url_cache: Arc<Mutex<HashMap<String, CachedSongUrl>>>,
     pub session_epoch: Arc<Mutex<u64>>,
     pub qr_poll_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes the startup restore with heartbeat/window-restore account
+    /// checks. A heartbeat that runs while the restore is validating the same
+    /// cookies must not call `set_session` and invalidate the restore epoch.
+    pub auth_restore_lock: Arc<tokio::sync::Mutex<()>>,
     pub api: reqwest::Client,
     pub stream: reqwest::Client,
 }
@@ -106,6 +110,7 @@ impl AppState {
             url_cache: Arc::new(Mutex::new(HashMap::new())),
             session_epoch: Arc::new(Mutex::new(0)),
             qr_poll_lock: Arc::new(tokio::sync::Mutex::new(())),
+            auth_restore_lock: Arc::new(tokio::sync::Mutex::new(())),
             api,
             stream,
         }

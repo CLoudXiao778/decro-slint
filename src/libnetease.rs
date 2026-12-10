@@ -868,6 +868,12 @@ pub fn song_like(id: &str, like: bool) -> Result<(), String> {
 }
 
 fn qr_error(body: &str, code: f64, fallback: &str) -> String {
+    // The QR unikey endpoint can answer -462 both for an already-authenticated
+    // session and for a risk-control challenge. The caller checks the live
+    // session first; if there is none, this is the actionable message.
+    if code == -462.0 {
+        return "网易要求完成人机验证，请稍后重试".to_string();
+    }
     serde_json::from_str::<Value>(body)
         .ok()
         .and_then(|json| {
@@ -1144,8 +1150,19 @@ unsafe fn alloc_c_string(value: &str) -> *mut c_char {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_song_url_response;
+    use super::{parse_song_url_response, qr_error};
     use serde_json::json;
+
+    #[test]
+    fn qr_462_is_reported_as_a_retryable_challenge() {
+        let error = qr_error(
+            r#"{"code":-462,"message":"登录状态发生变化，请稍后再试"}"#,
+            -462.0,
+            "二维码获取失败",
+        );
+        assert!(error.contains("人机验证"));
+        assert!(!error.contains("登录状态发生变化"));
+    }
 
     #[test]
     fn song_url_reads_actual_level_and_bitrate() {
