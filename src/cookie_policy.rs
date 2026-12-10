@@ -73,6 +73,44 @@ pub fn cookie_value<'a>(cookies: &'a str, expected: &str) -> Option<&'a str> {
     })
 }
 
+/// Fingerprints of only the authentication cookies. A web refresh counts as
+/// rotated only when one of these changes; NMTID/sDeviceId/__csrf churn is
+/// not a renewed login.
+pub fn auth_cookie_fingerprints(cookies: &str) -> BTreeMap<String, String> {
+    cookie_map(cookies)
+        .into_iter()
+        .filter(|(name, _)| is_auth_cookie_name(name))
+        .map(|(name, value)| (name, cookie_fingerprint(&value)))
+        .collect()
+}
+
+/// Merge already-filtered Set-Cookie lines into a temporary jar. Used to
+/// validate a candidate cookie set before it is allowed into the live C jar.
+pub fn merge_set_cookie_lines(jar: &mut BTreeMap<String, String>, raw: &str) {
+    for line in raw.lines() {
+        let Some(pair) = line.split(';').next() else {
+            continue;
+        };
+        let Some((name, value)) = pair.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let value = value.trim();
+        let lower = line.to_ascii_lowercase();
+        let expired = value.is_empty()
+            || lower.contains("max-age=0")
+            || lower.contains("expires=thu, 01 jan 1970");
+        if expired {
+            jar.remove(name);
+        } else {
+            jar.insert(name.to_string(), value.to_string());
+        }
+    }
+}
+
 /// Short, non-reversible fingerprint for diagnostics. Cookie values are
 /// password-equivalent and must never be logged.
 pub fn cookie_fingerprint(value: &str) -> String {
@@ -439,6 +477,32 @@ mod tests {
             Some("def")
         );
         assert_eq!(crate::cookie_policy::cookie_value(text, "MUSIC_R_U"), None);
+    }
+
+    #[test]
+    fn only_auth_cookie_changes_count_as_a_rotation() {
+        let before = "MUSIC_U=old; __csrf=a; NMTID=one";
+        let non_auth = "MUSIC_U=old; __csrf=b; NMTID=two; sDeviceId=x";
+        let auth = "MUSIC_U=new; __csrf=a; NMTID=one";
+        assert_eq!(
+            crate::cookie_policy::auth_cookie_fingerprints(before),
+            crate::cookie_policy::auth_cookie_fingerprints(non_auth)
+        );
+        assert_ne!(
+            crate::cookie_policy::auth_cookie_fingerprints(before),
+            crate::cookie_policy::auth_cookie_fingerprints(auth)
+        );
+    }
+
+    #[test]
+    fn candidate_jar_merges_filtered_set_cookie_lines() {
+        let mut jar = cookie_map("MUSIC_U=old; NMTID=one");
+        crate::cookie_policy::merge_set_cookie_lines(
+            &mut jar,
+            "MUSIC_U=new; Path=/\nNMTID=one; Max-Age=0",
+        );
+        assert_eq!(jar.get("MUSIC_U").map(String::as_str), Some("new"));
+        assert!(!jar.contains_key("NMTID"));
     }
 
     #[test]

@@ -353,6 +353,25 @@ async fn fetch_account(state: &AppState, cookies: &str) -> Result<Option<Account
     Ok(account_from_json(&json))
 }
 
+/// Account validation used before a candidate cookie set is allowed into the
+/// live jars. It deliberately ignores response Set-Cookie headers so a
+/// rejected/guest session cannot touch C, Rust or DPAPI state.
+async fn fetch_account_quiet(state: &AppState, cookies: &str) -> Result<Option<Account>, String> {
+    let response = state
+        .api
+        .get(format!("{API_BASE}/api/nuser/account/get"))
+        .header(reqwest::header::COOKIE, cookies)
+        .header(reqwest::header::REFERER, format!("{API_BASE}/"))
+        .send()
+        .await
+        .map_err(|e| format!("读取账号信息失败: {e}"))?;
+    let json: Value = response
+        .json()
+        .await
+        .map_err(|e| format!("账号信息格式异常: {e}"))?;
+    Ok(account_from_json(&json))
+}
+
 async fn fetch_account_with_retry(state: &AppState, cookies: &str) -> Option<Account> {
     for attempt in 0..3 {
         match fetch_account(state, cookies).await {
@@ -632,6 +651,24 @@ pub enum SessionRefresh {
     },
 }
 
+fn web_refresh_is_success(
+    before: &str,
+    candidate: &str,
+    expected: Option<&Account>,
+    found: Option<&Account>,
+) -> bool {
+    let rotated = crate::cookie_policy::auth_cookie_fingerprints(before)
+        != crate::cookie_policy::auth_cookie_fingerprints(candidate);
+    if !rotated {
+        return false;
+    }
+    match (expected, found) {
+        (Some(expected), Some(found)) => expected.user_id == found.user_id,
+        (None, Some(_)) => true,
+        _ => false,
+    }
+}
+
 /// Apply verified refresh cookies to the C jar, Rust mirror and DPAPI file.
 fn persist_refreshed_cookies(state: &AppState, cookies: &str, reason: &str) -> bool {
     if !has_auth_cookie(cookies) {
@@ -653,17 +690,27 @@ fn persist_refreshed_cookies(state: &AppState, cookies: &str, reason: &str) -> b
     }
 }
 
+fn rollback_refreshed_cookies(state: &AppState, before: &str) {
+    crate::libnetease::set_cookies(before);
+    crate::libnetease::clear_pending_set_cookies("refresh-web-rollback");
+    state.set_cookies(Some(before.to_string()));
+}
+
 /// QR-login cookies do not always carry `MUSIC_R_U`, and NetEase rejects the
 /// token-refresh endpoint with `bizCode=400` when it is missing. A plain web
-/// request still rotates `MUSIC_U`/`__csrf` through Set-Cookie and is the
-/// fallback used by the Tauri build. Keep the same epoch and filtering rules
-/// as every other direct response.
+/// request can rotate cookies through Set-Cookie.
+///
+/// The response is applied to a temporary jar first. Only when an auth cookie
+/// really changed and `account/get` confirms a valid (and, when known, the
+/// same) account is the candidate committed to the live C jar, Rust mirror and
+/// DPAPI file. This rejects guest MUSIC_U and NMTID-only churn.
 async fn refresh_web_session(
     state: &AppState,
     before: &str,
     epoch: u64,
 ) -> Result<(String, bool), String> {
     let request_epoch = crate::state::cookie_epoch();
+    let expected_account = state.account();
     let response = state
         .api
         .get(API_BASE)
@@ -683,30 +730,67 @@ async fn refresh_web_session(
         .filter(|value| !value.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
-    if !raw.is_empty() {
-        let filtered = crate::libnetease::filter_response_set_cookies(
-            &raw,
-            "web-refresh",
-            true,
-            request_epoch,
+    let filtered = if raw.is_empty() {
+        crate::cookie_policy::FilteredSetCookies::default()
+    } else {
+        crate::libnetease::filter_response_set_cookies(&raw, "web-refresh", true, request_epoch)
+    };
+    let mut candidate = crate::cookie_policy::cookie_map(before);
+    crate::cookie_policy::merge_set_cookie_lines(&mut candidate, &filtered.kept);
+    let candidate_cookies = cookie_header(&candidate);
+    let before_auth = crate::cookie_policy::auth_cookie_fingerprints(before);
+    let candidate_auth = crate::cookie_policy::auth_cookie_fingerprints(&candidate_cookies);
+    if candidate_auth == before_auth {
+        crate::logger::log("info", "auth", "web refresh skipped: no auth cookie change");
+        return Ok((before.to_string(), false));
+    }
+    let found_account = fetch_account_quiet(state, &candidate_cookies).await?;
+    if !web_refresh_is_success(
+        before,
+        &candidate_cookies,
+        expected_account.as_ref(),
+        found_account.as_ref(),
+    ) {
+        crate::logger::log(
+            "warn",
+            "auth",
+            &format!(
+                "web refresh rejected: account_valid={} same_user={}",
+                found_account.is_some(),
+                match (&expected_account, &found_account) {
+                    (Some(expected), Some(found)) => expected.user_id == found.user_id,
+                    _ => false,
+                }
+            ),
         );
-        if crate::libnetease::apply_filtered_response_cookies(
-            &filtered,
-            "web-refresh",
-            request_epoch,
-        ) {
-            let merge_epoch = crate::state::cookie_epoch();
-            state.merge_set_cookie(&filtered.kept, "web-refresh", merge_epoch);
-        }
+        return Ok((before.to_string(), false));
     }
     if state.session_epoch() != epoch {
         return Err("网页续期期间登录状态已变化".to_string());
     }
-    let after = current_cookies(state);
-    if !has_auth_cookie(&after) {
-        return Err("网页续期后没有可用的登录 cookie".to_string());
+    if !crate::libnetease::apply_filtered_response_cookies(&filtered, "web-refresh", request_epoch)
+    {
+        return Err("网页续期结果已过期".to_string());
     }
-    Ok((after.clone(), after != before))
+    let merge_epoch = crate::state::cookie_epoch();
+    if !state.merge_set_cookie(&filtered.kept, "web-refresh", merge_epoch) {
+        rollback_refreshed_cookies(state, before);
+        return Err("网页续期合并失败".to_string());
+    }
+    let after = current_cookies(state);
+    if crate::cookie_policy::auth_cookie_fingerprints(&after) == before_auth {
+        rollback_refreshed_cookies(state, before);
+        return Ok((before.to_string(), false));
+    }
+    crate::logger::log(
+        "info",
+        "auth",
+        &format!(
+            "web refresh accepted auth_before={:?} auth_after={:?}",
+            before_auth, candidate_auth
+        ),
+    );
+    Ok((after, true))
 }
 
 /// Renew the login token. Failures are classified so a network blip or a
@@ -1915,8 +1999,8 @@ pub fn persist_state_cookies(state: &AppState) {
 mod tests {
     use super::{
         classify_refresh, classify_restore_outcome, cookie_summary, expire_allowed, has_cookie,
-        normalize_cookie_input, refresh_backoff_secs, resolve_status_after_race, RefreshClass,
-        SessionStatus,
+        normalize_cookie_input, refresh_backoff_secs, resolve_status_after_race,
+        web_refresh_is_success, RefreshClass, SessionStatus,
     };
     use crate::state::Account;
 
@@ -1962,6 +2046,51 @@ mod tests {
         assert!(has_cookie("MUSIC_U=u; __csrf=c", "__csrf"));
         assert!(!has_cookie("MUSIC_U=u; MUSIC_R_U=", "MUSIC_R_U"));
         assert!(!has_cookie("MUSIC_U=u", "MUSIC_R_U"));
+    }
+
+    #[test]
+    fn web_refresh_only_accepts_auth_rotation_with_a_valid_same_account() {
+        let expected = account();
+        let before = "MUSIC_U=old; NMTID=a; sDeviceId=x";
+        let non_auth = "MUSIC_U=old; NMTID=b; sDeviceId=y";
+        let rotated = "MUSIC_U=new; NMTID=a; sDeviceId=x";
+        let guest = "MUSIC_U=guest; NMTID=a; sDeviceId=x";
+
+        assert!(!web_refresh_is_success(
+            before,
+            non_auth,
+            Some(&expected),
+            Some(&expected)
+        ));
+        assert!(web_refresh_is_success(
+            before,
+            rotated,
+            Some(&expected),
+            Some(&expected)
+        ));
+        assert!(!web_refresh_is_success(
+            before,
+            guest,
+            Some(&expected),
+            None
+        ));
+
+        let other = Account {
+            user_id: "99".to_string(),
+            ..expected.clone()
+        };
+        assert!(!web_refresh_is_success(
+            before,
+            rotated,
+            Some(&expected),
+            Some(&other)
+        ));
+        assert!(web_refresh_is_success(
+            before,
+            rotated,
+            None,
+            Some(&expected)
+        ));
     }
 
     #[test]

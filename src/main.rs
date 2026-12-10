@@ -41,6 +41,9 @@ slint::include_modules!();
 
 /// Cover pixels preloaded from the disk cache for the rows of one page.
 type CoverImages = HashMap<String, SharedPixelBuffer<Rgba8Pixel>>;
+/// Keep the synchronous first-frame decode bounded. Slower covers are left to
+/// the existing background loader instead of delaying the UI.
+const COVER_PRELOAD_BUDGET_MS: u128 = 120;
 
 /// Shown in the settings footer, e.g. `0.4.2+18df9b6`. The base version only
 /// changes when a release is actually prepared; iteration builds stay
@@ -3685,8 +3688,9 @@ fn home_cover_endpoints(home: &netease::HomeFeed) -> Vec<String> {
     endpoints
 }
 
-/// Keep the synchronous preload to the first screenful. The rest of the rows
-/// are filled by the background cover loaders as they scroll into use.
+/// Keep the synchronous preload to the home first screen only. The 30 covers
+/// behind "更多" and off-screen tracks are warmed by `spawn_home_covers` after
+/// the first frame instead of blocking it.
 fn home_preload_endpoints(home: &netease::HomeFeed) -> Vec<String> {
     let parts = home_parts(home);
     let mut endpoints = Vec::new();
@@ -3696,34 +3700,25 @@ fn home_preload_endpoints(home: &netease::HomeFeed) -> Vec<String> {
     if let Some(playlist) = &parts.feature {
         endpoints.push(cover_url(&playlist.cover_url, 500));
     }
-    for playlist in parts.shelf.iter().take(10) {
+    for playlist in parts.shelf.iter().take(8) {
         endpoints.push(cover_url(
             &playlist.cover_url,
             playlist_cover_size(PlaylistTarget::Home),
         ));
     }
-    // The recommendation page renders 30 rows; preload all of them so the
-    // first open of "更多" never starts from placeholders when the disk cache
-    // already has the artwork.
-    for playlist in parts.recommend_all.iter().take(30) {
-        endpoints.push(cover_url(
-            &playlist.cover_url,
-            playlist_cover_size(PlaylistTarget::RecommendAll),
-        ));
-    }
-    for (index, track) in home.recent.iter().take(20).enumerate() {
+    for (index, track) in home.recent.iter().take(8).enumerate() {
         endpoints.push(cover_url(
             &track.cover_url,
             track_cover_size(TrackTarget::Recent, index),
         ));
     }
-    for (index, track) in home.daily.iter().take(20).enumerate() {
+    for (index, track) in home.daily.iter().take(8).enumerate() {
         endpoints.push(cover_url(
             &track.cover_url,
             track_cover_size(TrackTarget::Daily, index),
         ));
     }
-    for (index, track) in home.new_songs.iter().take(12).enumerate() {
+    for (index, track) in home.new_songs.iter().take(8).enumerate() {
         endpoints.push(cover_url(
             &track.cover_url,
             track_cover_size(TrackTarget::New, index),
@@ -3743,7 +3738,16 @@ async fn preload_covers(endpoints: Vec<String>) -> CoverImages {
         let mut seen = std::collections::HashSet::new();
         let mut hits = 0usize;
         let mut misses = 0usize;
+        let mut skipped = 0usize;
+        let mut budget_hit = false;
         for endpoint in endpoints {
+            if !budget_hit && started.elapsed().as_millis() >= COVER_PRELOAD_BUDGET_MS {
+                budget_hit = true;
+            }
+            if budget_hit {
+                skipped += 1;
+                continue;
+            }
             if endpoint.is_empty() || !seen.insert(endpoint.clone()) {
                 continue;
             }
@@ -3764,15 +3768,24 @@ async fn preload_covers(endpoints: Vec<String>) -> CoverImages {
                 misses += 1;
             }
         }
+        let elapsed = started.elapsed().as_millis();
         crate::logger::log(
             "info",
             "cover",
             &format!(
-                "preload endpoints={total} unique={} hits={hits} misses={misses} elapsed_ms={}",
-                seen.len(),
-                started.elapsed().as_millis()
+                "preload endpoints={total} unique={} hits={hits} misses={misses} skipped={skipped} budget_ms={COVER_PRELOAD_BUDGET_MS} budget_hit={budget_hit} elapsed_ms={elapsed}",
+                seen.len()
             ),
         );
+        if budget_hit {
+            crate::logger::log(
+                "warn",
+                "cover",
+                &format!(
+                    "preload exceeded budget: elapsed_ms={elapsed} skipped={skipped}; remaining covers stay on the background loader"
+                ),
+            );
+        }
         covers
     })
     .await
@@ -3795,7 +3808,7 @@ async fn render_home_models(ui: &Weak<AppWindow>, home: &netease::HomeFeed) {
         "info",
         "cover",
         &format!(
-            "preload plan shelf={} recommend={} endpoints={}",
+            "preload plan shelf={} recommend_bg={} endpoints={} budget_ms={COVER_PRELOAD_BUDGET_MS}",
             parts_for_log.shelf.len(),
             parts_for_log.recommend_all.len(),
             preload.len()
@@ -8510,12 +8523,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::{
         commit_detail_navigation, cover_endpoint_variants, cover_url, detail_share_url,
-        filter_library_playlists, filter_library_tracks, home_preload_endpoints, lyric_index_at,
-        lyric_is_long, lyric_item_for_ui, manual_next_index, manual_prev_index, natural_next_index,
-        playlist_id_from_input, qr_countdown_text, qr_poll_should_continue, qr_retry_delay,
-        quality_label, search_back_action, search_entry_action, search_origin_from_page,
-        set_queue_source, take_back_target, take_pending_report, DetailEntry, PlayMode, PlayReport,
-        Player, SearchBackAction, SearchEntryAction, SearchOrigin,
+        filter_library_playlists, filter_library_tracks, home_cover_endpoints,
+        home_preload_endpoints, lyric_index_at, lyric_is_long, lyric_item_for_ui,
+        manual_next_index, manual_prev_index, natural_next_index, playlist_id_from_input,
+        qr_countdown_text, qr_poll_should_continue, qr_retry_delay, quality_label,
+        search_back_action, search_entry_action, search_origin_from_page, set_queue_source,
+        take_back_target, take_pending_report, DetailEntry, PlayMode, PlayReport, Player,
+        SearchBackAction, SearchEntryAction, SearchOrigin,
     };
     use crate::netease::{HomeFeed, LyricLine, PlaylistDto, TrackDto};
     use std::sync::{Arc, Mutex};
@@ -8558,7 +8572,7 @@ mod tests {
     }
 
     #[test]
-    fn home_preload_covers_the_whole_recommendation_and_first_track_rows() {
+    fn home_preload_keeps_the_first_screen_and_defers_recommendations() {
         let recommended = (0..30)
             .map(|index| {
                 let mut playlist = test_playlist(&index.to_string(), "p", "c");
@@ -8581,9 +8595,18 @@ mod tests {
             recent,
             error: None,
         };
-        let endpoints = home_preload_endpoints(&feed);
-        assert!(endpoints.contains(&cover_url(&feed.recommended[29].cover_url, 256)));
-        assert!(endpoints.contains(&cover_url(&feed.recent[19].cover_url, 256)));
+        let sync = home_preload_endpoints(&feed);
+        let background = home_cover_endpoints(&feed);
+        assert!(
+            sync.len() <= 34,
+            "first-screen preload grew again: {}",
+            sync.len()
+        );
+        assert!(sync.contains(&cover_url(&feed.recent[7].cover_url, 256)));
+        assert!(!sync.contains(&cover_url(&feed.recent[8].cover_url, 256)));
+        // Recommendation "更多" covers must not block the home first frame.
+        assert!(!sync.contains(&cover_url(&feed.recommended[29].cover_url, 256)));
+        assert!(background.contains(&cover_url(&feed.recommended[29].cover_url, 256)));
     }
 
     #[test]

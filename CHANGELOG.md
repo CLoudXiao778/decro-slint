@@ -11,8 +11,8 @@
 - 修复登录后频繁被登出：Set-Cookie 统一按 cookie epoch + 请求是否携带认证信息过滤，匿名/旧请求不能覆盖或删除 MUSIC_U/MUSIC_R_U/MUSIC_A；登录/导入/续期成功后清空旧 pending；C jar、Rust 镜像和 DPAPI 以 C jar 为持久化来源并原子保存；refresh 301 先做一次 account/get 独立确认，expire 增加 session epoch 守卫，避免并发检查清掉新登录；认证日志增加来源、请求认证状态、cookie 名与指纹（不记录值）
 - 修复启动后 UI 显示未登录但请求已是登录态：启动 restore 与心跳/窗口恢复共用 restore 锁，心跳在 restore 完成前不再抢占 session epoch；epoch 变化时改为回读当前账号和实时 cookie，heartbeat 恢复账号后同步 UI，`Unknown` 不再直接当成未登录
 - 修复有效登录态点“登录”仍请求二维码、unikey 返回 -462 后卡住：已登录时直接关闭登录框并刷新，-462 显示为可重试的人机验证提示
-- 续期按能力分流：没有 `MUSIC_R_U`（扫码登录常见）时走网页会话 Set-Cookie 续期；token 续期被 `bizCode=400` 拒绝时先持久化已轮转 cookie，再尝试网页回退；失败按 30 分钟/2 小时/6 小时退避，不再永久暂停。日志增加请求 cookie 名、csrf 长度、os、`MUSIC_R_U` 存在性和响应 bizCode（不记录值）
-- 封面首屏预载扩展到 30 个推荐歌单和 20 条最近/每日；按同一图片的不同 `param` 尺寸回退命中磁盘缓存，并记录预载 hit/miss/耗时
+- 续期按能力分流：没有 `MUSIC_R_U`（扫码登录常见）时走网页会话 Set-Cookie 续期；token 续期被 `bizCode=400` 拒绝时先持久化已轮转 cookie，再尝试网页回退；失败按 30 分钟/2 小时/6 小时退避，不再永久暂停。网页续期先用临时 jar 验证：只有 `MUSIC_U`/`MUSIC_R_U`/`MUSIC_A` 指纹真正变化且 `account/get` 仍是同一有效账号才写入 C jar/Rust 镜像/DPAPI；游客 `MUSIC_U`、仅 NMTID 变化或换号一律拒绝。日志增加请求 cookie 名、csrf 长度、os、`MUSIC_R_U` 存在性和响应 bizCode（不记录值）
+- 封面首帧同步预载只保留首页首屏（每日/雷达、推荐歌单前 8、最近/每日/新歌各前 8），推荐页 30 个封面改由后台预热；同步解码超过 120ms 即停止剩余项，避免慢盘/冷缓存拖慢启动。按同一图片的不同 `param` 尺寸回退命中磁盘缓存，并记录预载 hit/miss/skipped/耗时
 
 ## 0.4.4
 
