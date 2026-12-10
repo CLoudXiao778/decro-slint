@@ -1987,15 +1987,11 @@ export component AppWindow inherits Window {
                         }
 
                         if root.search-active && root.search-kind == "playlist" && root.search-playlists.length > 0 : VerticalLayout {
-                            spacing: 12px;
+                            spacing: 10px;
                             Text { text: "歌单"; color: Theme.text; font-size: 20px; font-weight: 700; }
-                            Flickable {
-                                height: 236px;
-                                content-width: root.search-playlists.length * 192px;
-                                content-height: self.height;
-                                for item[index] in root.search-playlists : ShelfCard {
-                                    x: index * 192px;
-                                    y: 0;
+                            VerticalLayout {
+                                spacing: 6px;
+                                for item in root.search-playlists : PlaylistRow {
                                     item: item;
                                     clicked => { root.open-playlist(item.id); }
                                 }

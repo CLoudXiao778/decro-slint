@@ -1340,6 +1340,13 @@ fn lyric_result_items_for_ui(items: &[netease::LyricSearchDto]) -> Vec<LyricResu
         .collect()
 }
 
+fn lyric_cover_endpoint(item: &netease::LyricSearchDto, index: usize) -> String {
+    cover_url(
+        &item.track.cover_url,
+        track_cover_size(TrackTarget::Search, index),
+    )
+}
+
 #[derive(Clone, Copy)]
 enum TrackTarget {
     Recent,
@@ -1448,6 +1455,60 @@ async fn load_track_covers(
                 return;
             }
             item.cover = Image::from_rgba8(image);
+            model.set_row_data(index, item);
+        });
+    }
+}
+
+async fn load_lyric_covers(
+    state: Arc<AppState>,
+    ui: Weak<AppWindow>,
+    lyrics: Vec<netease::LyricSearchDto>,
+    limit: usize,
+) {
+    let semaphore = Arc::new(Semaphore::new(8));
+    let mut tasks = JoinSet::new();
+    for (index, item) in lyrics.into_iter().take(limit).enumerate() {
+        let endpoint = lyric_cover_endpoint(&item, index);
+        if endpoint.is_empty() {
+            continue;
+        }
+        let state = state.clone();
+        let semaphore = semaphore.clone();
+        let track_id = item.track.id.clone();
+        tasks.spawn(async move {
+            let Ok(_permit) = semaphore.acquire_owned().await else {
+                return None;
+            };
+            tokio::time::timeout(Duration::from_secs(8), fetch_cover(&state, endpoint))
+                .await
+                .ok()
+                .flatten()
+                .map(|path| (index, track_id, path))
+        });
+    }
+    while let Some(joined) = tasks.join_next().await {
+        let Ok(Some((index, track_id, path))) = joined else {
+            continue;
+        };
+        let decode_path = path.clone();
+        let image = tokio::task::spawn_blocking(move || cover_buffer(&decode_path))
+            .await
+            .ok()
+            .flatten();
+        let Some(image) = image else {
+            cover_cache::forget_path(&path);
+            continue;
+        };
+        update_ui(&ui, move |ui| {
+            let model = ui.get_search_lyrics();
+            let Some(mut item) = model.row_data(index) else {
+                return;
+            };
+            if item.track.id.as_str() != track_id.as_str() {
+                return;
+            }
+            item.track.cover = Image::from_rgba8(image);
             model.set_row_data(index, item);
         });
     }
@@ -5523,6 +5584,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if let Ok(mut catalog) = catalog.lock() {
                                 catalog.search_lyric_tracks = tracks;
                             }
+                            let lyric_covers = data.lyrics.clone();
                             update_ui(&weak, move |ui| {
                                 ui.set_search_lyric_query(request_keyword.into());
                                 ui.set_search_lyrics(ModelRc::from(Rc::new(VecModel::from(
@@ -5531,6 +5593,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ui.set_search_loading(false);
                                 ui.set_status_text("".into());
                             });
+                            tokio::spawn(load_lyric_covers(
+                                state.clone(),
+                                weak.clone(),
+                                lyric_covers,
+                                18,
+                            ));
                         }
                         Err(error) => update_ui(&weak, move |ui| {
                             ui.set_search_lyric_query(request_keyword.into());
@@ -5599,7 +5667,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             weak.clone(),
                             PlaylistTarget::Search,
                             cover_items,
-                            12,
+                            24,
                         ));
                         tokio::spawn(load_cover_refs(
                             state.clone(),
@@ -8524,14 +8592,17 @@ mod tests {
     use super::{
         commit_detail_navigation, cover_endpoint_variants, cover_url, detail_share_url,
         filter_library_playlists, filter_library_tracks, home_cover_endpoints,
-        home_preload_endpoints, lyric_index_at, lyric_is_long, lyric_item_for_ui,
-        manual_next_index, manual_prev_index, natural_next_index, playlist_id_from_input,
-        qr_countdown_text, qr_poll_should_continue, qr_retry_delay, quality_label,
-        search_back_action, search_entry_action, search_origin_from_page, set_queue_source,
-        take_back_target, take_pending_report, DetailEntry, PlayMode, PlayReport, Player,
-        SearchBackAction, SearchEntryAction, SearchOrigin,
+        home_preload_endpoints, lyric_cover_endpoint, lyric_index_at, lyric_is_long,
+        lyric_item_for_ui, lyric_result_items_for_ui, manual_next_index, manual_prev_index,
+        natural_next_index, playlist_cover_size, playlist_id_from_input, playlist_items_for_ui,
+        playlist_items_with_covers, qr_countdown_text, qr_poll_should_continue, qr_retry_delay,
+        quality_label, search_back_action, search_entry_action, search_origin_from_page,
+        set_queue_source, take_back_target, take_pending_report, CoverImages, DetailEntry,
+        PlayMode, PlayReport, Player, PlaylistTarget, SearchBackAction, SearchEntryAction,
+        SearchOrigin,
     };
-    use crate::netease::{HomeFeed, LyricLine, PlaylistDto, TrackDto};
+    use crate::netease::{HomeFeed, LyricLine, LyricSearchDto, PlaylistDto, TrackDto};
+    use slint::{Rgba8Pixel, SharedPixelBuffer};
     use std::sync::{Arc, Mutex};
 
     fn lyric(time: f64, text: &str) -> LyricLine {
@@ -8607,6 +8678,44 @@ mod tests {
         // Recommendation "更多" covers must not block the home first frame.
         assert!(!sync.contains(&cover_url(&feed.recommended[29].cover_url, 256)));
         assert!(background.contains(&cover_url(&feed.recommended[29].cover_url, 256)));
+    }
+
+    #[test]
+    fn playlist_search_rows_use_the_shared_list_model() {
+        let mut playlist = test_playlist("42", "Road Trip", "Alice");
+        playlist.track_count = 17;
+        playlist.cover_url = "https://p1.music.126.net/road.jpg".to_string();
+        let rows = playlist_items_for_ui(std::slice::from_ref(&playlist));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id.as_str(), "42");
+        assert_eq!(rows[0].title.as_str(), "Road Trip");
+        assert_eq!(rows[0].meta.as_str(), "Alice · 17 首");
+
+        let endpoint = cover_url(
+            &playlist.cover_url,
+            playlist_cover_size(PlaylistTarget::Search),
+        );
+        let mut covers = CoverImages::new();
+        covers.insert(endpoint, SharedPixelBuffer::<Rgba8Pixel>::new(1, 1));
+        let with_cover = playlist_items_with_covers(&[playlist], PlaylistTarget::Search, &covers);
+        assert!(with_cover[0].cover.width > 0);
+    }
+
+    #[test]
+    fn lyric_search_row_uses_the_album_cover_endpoint() {
+        let mut track = test_track("7", "晴天", "周杰伦");
+        track.cover_url = "https://p1.music.126.net/cover.jpg".to_string();
+        let item = LyricSearchDto {
+            track,
+            lines: vec!["故事的小黄花".to_string()],
+        };
+        assert_eq!(
+            lyric_cover_endpoint(&item, 0),
+            "https://p1.music.126.net/cover.jpg?param=120y120"
+        );
+        let rows = lyric_result_items_for_ui(&[item]);
+        assert_eq!(rows[0].track.id.as_str(), "7");
+        assert_eq!(rows[0].lines.as_str(), "故事的小黄花");
     }
 
     #[test]

@@ -2092,7 +2092,7 @@ pub async fn resolve_song_url(
 
 #[cfg(test)]
 mod tests {
-    use super::{filter_info_lines, parse_liked_ids, parse_lrc};
+    use super::{filter_info_lines, normalize_song, parse_liked_ids, parse_lrc};
     use serde_json::json;
 
     fn mk_lines(items: &[(f64, &str)]) -> Vec<(f64, String)> {
@@ -2100,6 +2100,27 @@ mod tests {
             .iter()
             .map(|(time, text)| (*time, (*text).to_string()))
             .collect()
+    }
+
+    #[test]
+    fn lyric_search_song_maps_the_album_cover_url() {
+        let value = json!({
+            "id": 123,
+            "name": "晴天",
+            "ar": [{"id": 1, "name": "周杰伦"}],
+            "al": {
+                "id": 2,
+                "name": "叶惠美",
+                "picUrl": "http://p1.music.126.net/cover.jpg"
+            },
+            "dt": 269000,
+            "fee": 0
+        });
+        let track = normalize_song(&value).expect("song");
+        assert_eq!(
+            track.cover_url,
+            "https://p1.music.126.net/cover.jpg?param=500y500"
+        );
     }
 
     #[test]
