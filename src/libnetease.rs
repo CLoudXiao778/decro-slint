@@ -89,6 +89,7 @@ extern "C" {
 
     fn ne_song_url_v1(id: *const c_char, level: *const c_char) -> *mut NeResp;
     fn ne_song_like(track_id: *const c_char, like: *const c_char) -> *mut NeResp;
+    fn ne_apply_request_strategy();
     fn ne_login_refresh() -> *mut NeResp;
     fn ne_eapi(url: *const c_char, data: *const Jmap) -> *mut c_char;
     fn jmap_new() -> *mut Jmap;
@@ -602,6 +603,9 @@ fn value_i64(value: &Value) -> Option<i64> {
 /// comment in `vendor/libnetease/src/service/services.c`.
 pub fn login_refresh() -> Result<RefreshReport, String> {
     init();
+    // Apply os=pc/NMTID before snapshotting the request diagnostics; the C
+    // refresh entry point applies the same idempotent strategy again.
+    unsafe { ne_apply_request_strategy() };
     let request_jar = cookie_header();
     let names = crate::cookie_policy::cookie_names(&request_jar);
     let csrf_len = crate::cookie_policy::cookie_value(&request_jar, "__csrf")

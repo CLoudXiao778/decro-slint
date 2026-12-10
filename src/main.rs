@@ -3789,7 +3789,19 @@ async fn render_home_models(ui: &Weak<AppWindow>, home: &netease::HomeFeed) {
     let home = netease::HomeFeed::clone(home);
     let protected = home_cover_endpoints(&home);
     cover_cache::protect_page(protected.into_iter().filter(|url| !url.is_empty()));
-    let covers = preload_covers(home_preload_endpoints(&home)).await;
+    let parts_for_log = home_parts(&home);
+    let preload = home_preload_endpoints(&home);
+    crate::logger::log(
+        "info",
+        "cover",
+        &format!(
+            "preload plan shelf={} recommend={} endpoints={}",
+            parts_for_log.shelf.len(),
+            parts_for_log.recommend_all.len(),
+            preload.len()
+        ),
+    );
+    let covers = preload_covers(preload).await;
     update_ui(ui, move |ui| {
         let parts = home_parts(&home);
         let daily_first = home.daily.first().cloned();

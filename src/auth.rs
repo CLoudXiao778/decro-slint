@@ -783,6 +783,9 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
                 }
             }
             Err(error) => {
+                if state.session_epoch() != epoch || SESSION_EXPIRED.load(Ordering::Relaxed) {
+                    return SessionRefresh::Skipped;
+                }
                 note_refresh_failure("web-session-error");
                 crate::logger::log(
                     "warn",
@@ -796,6 +799,10 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
     let report = match tokio::task::spawn_blocking(crate::libnetease::login_refresh).await {
         Ok(Ok(report)) => report,
         Ok(Err(error)) => {
+            if state.session_epoch() != epoch {
+                return SessionRefresh::Skipped;
+            }
+            note_refresh_failure("transport");
             crate::logger::log(
                 "warn",
                 "auth",
@@ -804,6 +811,10 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
             return SessionRefresh::Transient { message: error };
         }
         Err(error) => {
+            if state.session_epoch() != epoch {
+                return SessionRefresh::Skipped;
+            }
+            note_refresh_failure("thread");
             let message = format!("登录续期线程失败: {error}");
             crate::logger::log("warn", "auth", &format!("refresh thread failed: {error}"));
             return SessionRefresh::Transient { message };
@@ -969,6 +980,9 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
                     note_refresh_failure("token-rejected-web-unchanged");
                 }
                 Err(error) => {
+                    if state.session_epoch() != epoch || SESSION_EXPIRED.load(Ordering::Relaxed) {
+                        return SessionRefresh::Skipped;
+                    }
                     crate::logger::log(
                         "warn",
                         "auth",
