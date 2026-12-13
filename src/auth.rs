@@ -306,6 +306,23 @@ fn account_from_json(json: &Value) -> Option<Account> {
     })
 }
 
+/// A successful HTTP response can still carry a NetEase business error. Only a
+/// valid account payload or the explicit "not logged in" codes may be treated
+/// as a null profile; risk-control/transient codes must keep the saved cookie.
+fn account_response_error(json: &Value) -> Option<String> {
+    let code = json.get("code").and_then(Value::as_i64)?;
+    if matches!(code, 0 | 200 | 301) {
+        return None;
+    }
+    let message = json
+        .get("message")
+        .or_else(|| json.get("msg"))
+        .and_then(Value::as_str)
+        .filter(|message| !message.is_empty())
+        .unwrap_or("网易云拒绝了账号检查");
+    Some(format!("{message}（{code}）"))
+}
+
 async fn fetch_account(state: &AppState, cookies: &str) -> Result<Option<Account>, String> {
     let request_epoch = crate::state::cookie_epoch();
     let request_authenticated = has_auth_cookie(cookies);
@@ -349,6 +366,10 @@ async fn fetch_account(state: &AppState, cookies: &str) -> Result<Option<Account
         .json()
         .await
         .map_err(|e| format!("账号信息格式异常: {e}"))?;
+    if let Some(error) = account_response_error(&json) {
+        crate::logger::log("warn", "auth", &format!("account check failed: {error}"));
+        return Err(error);
+    }
 
     Ok(account_from_json(&json))
 }
@@ -369,6 +390,9 @@ async fn fetch_account_quiet(state: &AppState, cookies: &str) -> Result<Option<A
         .json()
         .await
         .map_err(|e| format!("账号信息格式异常: {e}"))?;
+    if let Some(error) = account_response_error(&json) {
+        return Err(error);
+    }
     Ok(account_from_json(&json))
 }
 
@@ -2109,12 +2133,13 @@ pub fn persist_state_cookies(state: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_refresh, classify_restore_outcome, cookie_summary, expire_allowed, has_cookie,
-        normalize_cookie_input, null_account_outcome, refresh_backoff_secs,
-        resolve_status_after_race, web_refresh_is_success, NullAccountOutcome, RefreshClass,
-        SessionRefresh, SessionStatus,
+        account_response_error, classify_refresh, classify_restore_outcome, cookie_summary,
+        expire_allowed, has_cookie, normalize_cookie_input, null_account_outcome,
+        refresh_backoff_secs, resolve_status_after_race, web_refresh_is_success,
+        NullAccountOutcome, RefreshClass, SessionRefresh, SessionStatus,
     };
     use crate::state::Account;
+    use serde_json::json;
 
     #[test]
     fn accepts_music_u() {
@@ -2272,6 +2297,25 @@ mod tests {
     fn logged_in_account_is_not_treated_as_logged_out() {
         let status = classify_restore_outcome(true, &Ok(Some(account())));
         assert!(matches!(status, SessionStatus::LoggedIn(account) if account.user_id == "42"));
+    }
+
+    #[test]
+    fn account_business_errors_are_not_the_same_as_logged_out() {
+        assert_eq!(
+            account_response_error(&json!({"code": 200, "profile": null})),
+            None
+        );
+        assert_eq!(
+            account_response_error(&json!({"code": 301, "msg": "需要登录"})),
+            None
+        );
+        let error = account_response_error(&json!({
+            "code": -460,
+            "message": "网络环境风险"
+        }))
+        .expect("risk control must be a request error");
+        assert!(error.contains("网络环境风险"));
+        assert!(error.contains("-460"));
     }
 
     #[test]
