@@ -651,6 +651,30 @@ pub enum SessionRefresh {
     },
 }
 
+/// How a successful account lookup that returned no profile must be handled.
+///
+/// This mirrors Cirro's `AccountRepository`: a completed login-status request
+/// with `profile == null` means the cookie is definitely dead, while only a
+/// failed request keeps the cookie for an offline retry. A refresh can rescue
+/// the session, but a rejected/skipped/unchanged refresh cannot, so it must
+/// become a visible logout instead of a fake "logged in but only trial audio"
+/// state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NullAccountOutcome {
+    LoggedOut,
+    Offline,
+}
+
+fn null_account_outcome(refresh: &SessionRefresh) -> NullAccountOutcome {
+    match refresh {
+        SessionRefresh::Transient { .. } => NullAccountOutcome::Offline,
+        SessionRefresh::Skipped
+        | SessionRefresh::Ok { .. }
+        | SessionRefresh::Unauthorized { .. }
+        | SessionRefresh::Failed { .. } => NullAccountOutcome::LoggedOut,
+    }
+}
+
 fn web_refresh_is_success(
     before: &str,
     candidate: &str,
@@ -1260,9 +1284,9 @@ pub async fn verify_session(state: &AppState) -> Result<Option<Account>, String>
     }
 }
 
-/// Heartbeat entry point: verify the account, refresh when due, and only try
-/// a refresh when the server explicitly returns no account. A transient
-/// network error leaves the session untouched.
+/// Heartbeat entry point: verify the account and refresh when due. A completed
+/// account check with no profile is a definite logout (same rule as Cirro's
+/// session model); only a transport error leaves the session untouched.
 pub async fn maintain_session(state: &AppState) {
     // Do not race the startup restore: it is already checking the same
     // cookies, and an uncoordinated set_session would invalidate its epoch.
@@ -1277,6 +1301,7 @@ pub async fn maintain_session(state: &AppState) {
     if SESSION_EXPIRED.load(Ordering::Relaxed) {
         return;
     }
+    let epoch = state.session_epoch();
     // A launch that started offline keeps the saved cookies but may not know
     // the account yet. Retry the account lookup instead of returning forever
     // just because the in-memory account is empty.
@@ -1299,7 +1324,17 @@ pub async fn maintain_session(state: &AppState) {
                 // main timer to re-apply the recovered account once.
                 SESSION_REVIVED.store(true, Ordering::Relaxed);
             }
-            Ok(None) => {}
+            Ok(None) => {
+                // The account check completed and said there is no profile.
+                // Keeping a cached login here would play VIP tracks as a guest
+                // while the UI still shows a logged-in account.
+                crate::logger::log(
+                    "warn",
+                    "auth",
+                    "heartbeat account=null during recovery; clearing credentials",
+                );
+                expire_session(state, epoch);
+            }
             Err(error) => {
                 crate::logger::log(
                     "debug",
@@ -1313,7 +1348,6 @@ pub async fn maintain_session(state: &AppState) {
     let Ok(_guard) = CHECK_LOCK.try_lock() else {
         return;
     };
-    let epoch = state.session_epoch();
     crate::logger::log("debug", "auth", "heartbeat start");
     match verify_session(state).await {
         Ok(Some(account)) => {
@@ -1337,29 +1371,20 @@ pub async fn maintain_session(state: &AppState) {
             if state.session_epoch() != epoch {
                 return;
             }
-            let now = unix_seconds();
-            let backoff_until = REFRESH_BACKOFF_UNTIL.load(Ordering::Relaxed);
-            if REFRESH_FAILURES.load(Ordering::Relaxed) > 0 && backoff_until > now {
-                crate::logger::log(
-                    "debug",
-                    "auth",
-                    &format!(
-                        "heartbeat account=null; refresh backoff={}s",
-                        backoff_until.saturating_sub(now)
-                    ),
-                );
+            // A completed account check with no profile is authoritative: the
+            // cookie is no longer a login. Try one refresh, which may still
+            // rotate a valid token; only a failed request may keep the session.
+            crate::logger::log("warn", "auth", "heartbeat account=null; attempting refresh");
+            let refresh = refresh_session(state).await;
+            if state.session_epoch() != epoch {
                 return;
             }
-            crate::logger::log("warn", "auth", "heartbeat account=null; attempting refresh");
-            match refresh_session(state).await {
+            match refresh {
                 SessionRefresh::Ok { rotated, biz_code } => {
                     crate::logger::log(
                         "info",
                         "auth",
-                        &format!(
-                            "session refresh ok rotated={rotated} bizCode={:?}",
-                            biz_code
-                        ),
+                        &format!("session refresh ok rotated={rotated} bizCode={biz_code:?}"),
                     );
                     match verify_session(state).await {
                         Ok(Some(account)) => {
@@ -1374,7 +1399,12 @@ pub async fn maintain_session(state: &AppState) {
                             SESSION_REVIVED.store(true, Ordering::Relaxed);
                         }
                         Ok(None) => {
-                            crate::logger::log("warn", "auth", "session still invalid after refresh")
+                            crate::logger::log(
+                                "warn",
+                                "auth",
+                                "session still invalid after refresh; clearing credentials",
+                            );
+                            expire_session(state, epoch);
                         }
                         Err(error) => crate::logger::log(
                             "warn",
@@ -1383,34 +1413,48 @@ pub async fn maintain_session(state: &AppState) {
                         ),
                     }
                 }
-                SessionRefresh::Unauthorized {
-                    code,
-                    biz_code,
-                    message,
-                } => crate::logger::log(
-                    "warn",
-                    "auth",
-                    &format!(
-                        "session expired (refresh unauthorized code={code} bizCode={biz_code:?} message={message})"
-                    ),
-                ),
-                SessionRefresh::Failed {
-                    code,
-                    biz_code,
-                    message,
-                } => crate::logger::log(
-                    "warn",
-                    "auth",
-                    &format!(
-                        "session check failed (refresh rejected code={code} bizCode={biz_code:?} message={message})"
-                    ),
-                ),
-                SessionRefresh::Transient { message } => crate::logger::log(
-                    "warn",
-                    "auth",
-                    &format!("session check failed (transient): {message}"),
-                ),
-                SessionRefresh::Skipped => {}
+                SessionRefresh::Unauthorized { code, biz_code, message } => {
+                    crate::logger::log(
+                        "warn",
+                        "auth",
+                        &format!(
+                            "session expired (refresh unauthorized code={code} bizCode={biz_code:?} message={message})"
+                        ),
+                    );
+                    if !SESSION_EXPIRED.load(Ordering::Relaxed) {
+                        expire_session(state, epoch);
+                    }
+                }
+                outcome => match null_account_outcome(&outcome) {
+                    NullAccountOutcome::Offline => {
+                        // Only a transport error keeps the cached session for a
+                        // later retry; the account check itself said null.
+                        if let SessionRefresh::Transient { message } = &outcome {
+                            crate::logger::log(
+                                "warn",
+                                "auth",
+                                &format!("session check failed (transient): {message}"),
+                            );
+                        }
+                    }
+                    NullAccountOutcome::LoggedOut => {
+                        if let SessionRefresh::Failed { code, biz_code, message } = &outcome {
+                            crate::logger::log(
+                                "warn",
+                                "auth",
+                                &format!(
+                                    "session check failed (refresh rejected code={code} bizCode={biz_code:?} message={message})"
+                                ),
+                            );
+                        }
+                        crate::logger::log(
+                            "warn",
+                            "auth",
+                            "heartbeat account=null and refresh made no progress; clearing credentials",
+                        );
+                        expire_session(state, epoch);
+                    }
+                },
             }
         }
         Err(error) => {
@@ -1885,23 +1929,35 @@ pub async fn auth_status(state: &AppState) -> SessionStatus {
                     // expire after the independent account check.
                     return SessionStatus::LoggedOut;
                 }
-                SessionRefresh::Transient { .. }
-                | SessionRefresh::Failed { .. }
-                | SessionRefresh::Skipped => {
-                    // A transient network error or a rejected request shape is
-                    // not proof that the credentials are dead. Keep them and
-                    // show the offline state.
-                    if state.session_epoch() != epoch {
-                        return status_after_session_change(state);
+                outcome => match null_account_outcome(&outcome) {
+                    NullAccountOutcome::Offline => {
+                        // Only a failed request (network/timeout) may keep the
+                        // cookie for the next launch. A successful account check
+                        // that returned null is a definite logout.
+                        if state.session_epoch() != epoch {
+                            return status_after_session_change(state);
+                        }
+                        let live = current_cookies(state);
+                        let kept = if live.trim().is_empty() {
+                            cookies
+                        } else {
+                            live
+                        };
+                        return offline_status(state, kept);
                     }
-                    let live = current_cookies(state);
-                    let kept = if live.trim().is_empty() {
-                        cookies
-                    } else {
-                        live
-                    };
-                    return offline_status(state, kept);
-                }
+                    NullAccountOutcome::LoggedOut => {
+                        if state.session_epoch() != epoch {
+                            return status_after_session_change(state);
+                        }
+                        crate::logger::log(
+                            "warn",
+                            "auth",
+                            "restore account=null and no renewed session; clearing credentials",
+                        );
+                        expire_session(state, epoch);
+                        return SessionStatus::LoggedOut;
+                    }
+                },
             }
         }
         clear_cached_account();
@@ -2045,8 +2101,9 @@ pub fn persist_state_cookies(state: &AppState) {
 mod tests {
     use super::{
         classify_refresh, classify_restore_outcome, cookie_summary, expire_allowed, has_cookie,
-        normalize_cookie_input, refresh_backoff_secs, resolve_status_after_race,
-        web_refresh_is_success, RefreshClass, SessionStatus,
+        null_account_outcome, normalize_cookie_input, refresh_backoff_secs,
+        resolve_status_after_race, web_refresh_is_success, NullAccountOutcome, RefreshClass,
+        SessionRefresh, SessionStatus,
     };
     use crate::state::Account;
 
@@ -2213,6 +2270,38 @@ mod tests {
         assert_eq!(
             classify_restore_outcome(true, &Ok::<_, String>(None)),
             SessionStatus::LoggedOut
+        );
+    }
+
+    #[test]
+    fn null_account_only_stays_offline_on_a_transport_error() {
+        assert_eq!(
+            null_account_outcome(&SessionRefresh::Transient { message: "timeout".to_string() }),
+            NullAccountOutcome::Offline
+        );
+        assert_eq!(
+            null_account_outcome(&SessionRefresh::Skipped),
+            NullAccountOutcome::LoggedOut
+        );
+        assert_eq!(
+            null_account_outcome(&SessionRefresh::Failed {
+                code: 200,
+                biz_code: Some(400),
+                message: "no rotation".to_string(),
+            }),
+            NullAccountOutcome::LoggedOut
+        );
+        assert_eq!(
+            null_account_outcome(&SessionRefresh::Unauthorized {
+                code: 301,
+                biz_code: None,
+                message: "expired".to_string(),
+            }),
+            NullAccountOutcome::LoggedOut
+        );
+        assert_eq!(
+            null_account_outcome(&SessionRefresh::Ok { rotated: false, biz_code: None }),
+            NullAccountOutcome::LoggedOut
         );
     }
 
