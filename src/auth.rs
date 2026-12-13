@@ -1413,7 +1413,11 @@ pub async fn maintain_session(state: &AppState) {
                         ),
                     }
                 }
-                SessionRefresh::Unauthorized { code, biz_code, message } => {
+                SessionRefresh::Unauthorized {
+                    code,
+                    biz_code,
+                    message,
+                } => {
                     crate::logger::log(
                         "warn",
                         "auth",
@@ -1438,7 +1442,12 @@ pub async fn maintain_session(state: &AppState) {
                         }
                     }
                     NullAccountOutcome::LoggedOut => {
-                        if let SessionRefresh::Failed { code, biz_code, message } = &outcome {
+                        if let SessionRefresh::Failed {
+                            code,
+                            biz_code,
+                            message,
+                        } = &outcome
+                        {
                             crate::logger::log(
                                 "warn",
                                 "auth",
@@ -2101,7 +2110,7 @@ pub fn persist_state_cookies(state: &AppState) {
 mod tests {
     use super::{
         classify_refresh, classify_restore_outcome, cookie_summary, expire_allowed, has_cookie,
-        null_account_outcome, normalize_cookie_input, refresh_backoff_secs,
+        normalize_cookie_input, null_account_outcome, refresh_backoff_secs,
         resolve_status_after_race, web_refresh_is_success, NullAccountOutcome, RefreshClass,
         SessionRefresh, SessionStatus,
     };
@@ -2276,7 +2285,9 @@ mod tests {
     #[test]
     fn null_account_only_stays_offline_on_a_transport_error() {
         assert_eq!(
-            null_account_outcome(&SessionRefresh::Transient { message: "timeout".to_string() }),
+            null_account_outcome(&SessionRefresh::Transient {
+                message: "timeout".to_string()
+            }),
             NullAccountOutcome::Offline
         );
         assert_eq!(
@@ -2300,7 +2311,10 @@ mod tests {
             NullAccountOutcome::LoggedOut
         );
         assert_eq!(
-            null_account_outcome(&SessionRefresh::Ok { rotated: false, biz_code: None }),
+            null_account_outcome(&SessionRefresh::Ok {
+                rotated: false,
+                biz_code: None
+            }),
             NullAccountOutcome::LoggedOut
         );
     }
