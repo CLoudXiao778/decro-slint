@@ -3309,7 +3309,9 @@ fn player_window(tracks: &[netease::TrackDto], index: usize) -> (Vec<netease::Tr
 }
 
 fn save_player(player: &Arc<Mutex<Player>>, position: f32) {
-    let _save_guard = PLAYBACK_SAVE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _save_guard = PLAYBACK_SAVE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let (queue, index, position, mode, original_queue, queue_source) = match player.lock() {
         Ok(player) => {
             if player.queue.is_empty() {
@@ -4022,8 +4024,7 @@ fn natural_next_is_local_replay(index: usize, len: usize, mode: PlayMode) -> boo
 /// Previous/restart decision for the previous button: restart the current
 /// track only when the loaded audio is past three seconds.
 fn prev_should_restart(current_loaded_position: Option<f32>) -> bool {
-    current_loaded_position
-        .is_some_and(|position| position.is_finite() && position > 3.0)
+    current_loaded_position.is_some_and(|position| position.is_finite() && position > 3.0)
 }
 
 fn manual_next_index(index: usize, len: usize, mode: PlayMode) -> Option<usize> {
@@ -4843,13 +4844,7 @@ fn load_home(
             if !home_generation_valid(state.as_ref(), epoch, generation) {
                 return;
             }
-            spawn_home_covers(
-                state.clone(),
-                ui.clone(),
-                &snapshot,
-                epoch,
-                generation,
-            );
+            spawn_home_covers(state.clone(), ui.clone(), &snapshot, epoch, generation);
             set_catalog_owner(&HOME_ACCOUNT, &account_id);
         }
 
@@ -4873,13 +4868,7 @@ fn load_home(
                     if !home_generation_valid(state.as_ref(), epoch, generation) {
                         return;
                     }
-                    spawn_home_covers(
-                        state.clone(),
-                        ui.clone(),
-                        &fallback,
-                        epoch,
-                        generation,
-                    );
+                    spawn_home_covers(state.clone(), ui.clone(), &fallback, epoch, generation);
                     let status_state = state.clone();
                     update_ui(&ui, move |ui| {
                         if home_generation_valid(status_state.as_ref(), epoch, generation) {
@@ -4895,13 +4884,7 @@ fn load_home(
                     if !home_generation_valid(state.as_ref(), epoch, generation) {
                         return;
                     }
-                    spawn_home_covers(
-                        state.clone(),
-                        ui.clone(),
-                        &fallback,
-                        epoch,
-                        generation,
-                    );
+                    spawn_home_covers(state.clone(), ui.clone(), &fallback, epoch, generation);
                     let status_state = state.clone();
                     update_ui(&ui, move |ui| {
                         if home_generation_valid(status_state.as_ref(), epoch, generation) {
@@ -5704,7 +5687,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.set_current_album(track.album.clone().into());
         ui.set_current_artist_id(track.artist_id.clone().into());
         ui.set_current_album_id(track.album_id.clone().into());
-        ui.set_current_artists(ModelRc::from(Rc::new(VecModel::from(restored_artist_links))));
+        ui.set_current_artists(ModelRc::from(Rc::new(VecModel::from(
+            restored_artist_links,
+        ))));
         ui.set_current_quality(quality_text.into());
         ui.set_current_track_quality(restored_track_quality.into());
         ui.set_queue_tracks(ModelRc::from(Rc::new(VecModel::from(track_items_for_ui(
@@ -5898,9 +5883,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 let recovery_runtime = task_runtime.clone();
                                                 task_runtime.spawn(async move {
                                                     for delay in [2u64, 5, 15] {
-                                                        tokio::time::sleep(
-                                                            Duration::from_secs(delay),
-                                                        )
+                                                        tokio::time::sleep(Duration::from_secs(
+                                                            delay,
+                                                        ))
                                                         .await;
                                                         let Some(account) =
                                                             auth::recover_account(&recovery_state)
@@ -5919,9 +5904,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                             ui.set_account_id(
                                                                 account.user_id.into(),
                                                             );
-                                                            ui.set_account_initial(
-                                                                initial.into(),
-                                                            );
+                                                            ui.set_account_initial(initial.into());
                                                         });
                                                         load_home(
                                                             &recovery_runtime,
@@ -9971,20 +9954,12 @@ mod tests {
     #[test]
     fn search_origin_stack_restores_nested_details_in_order() {
         let mut stack = Vec::new();
-        let outer = search_origin_from_page(
-            "detail",
-            "playlist",
-            "10",
-            "library",
-            320.0,
-        )
-        .unwrap();
+        let outer = search_origin_from_page("detail", "playlist", "10", "library", 320.0).unwrap();
         assert_eq!(outer.detail_origin, "library");
         assert_eq!(outer.detail_scroll, 320.0);
         push_search_origin(&mut stack, Some(outer));
 
-        let inner =
-            search_origin_from_page("detail", "artist", "20", "search", 88.5).unwrap();
+        let inner = search_origin_from_page("detail", "artist", "20", "search", 88.5).unwrap();
         push_search_origin(&mut stack, Some(inner));
         assert_eq!(stack.len(), 2);
 
@@ -10022,10 +9997,7 @@ mod tests {
     #[test]
     fn search_origin_page_and_home_paths_clear_the_stack() {
         let mut stack = Vec::new();
-        push_search_origin(
-            &mut stack,
-            search_origin_from_page("home", "", "", "", 0.0),
-        );
+        push_search_origin(&mut stack, search_origin_from_page("home", "", "", "", 0.0));
         assert_eq!(stack.len(), 1);
         clear_search_origin(&mut stack);
         assert!(stack.is_empty());
@@ -10349,7 +10321,10 @@ mod tests {
             test_track("remote", "Remote", "Artist"),
         ];
         let merged = merge_recent(&local, &remote);
-        let ids = merged.iter().map(|track| track.id.as_str()).collect::<Vec<_>>();
+        let ids = merged
+            .iter()
+            .map(|track| track.id.as_str())
+            .collect::<Vec<_>>();
         assert_eq!(ids, vec!["new", "old", "remote"]);
     }
 
@@ -10423,15 +10398,7 @@ mod tests {
         ));
         // Refreshing the displayed target is allowed.
         assert!(detail_response_allowed(
-            current,
-            request,
-            "detail",
-            "playlist",
-            "42",
-            "playlist",
-            "42",
-            None,
-            "detail"
+            current, request, "detail", "playlist", "42", "playlist", "42", None, "detail"
         ));
         // Opening another detail while the previous one is still visible is
         // allowed because it is the page that started this request.
@@ -10459,26 +10426,10 @@ mod tests {
             "detail"
         ));
         assert!(!detail_response_allowed(
-            current,
-            request,
-            "detail",
-            "playlist",
-            "7",
-            "playlist",
-            "42",
-            None,
-            "detail"
+            current, request, "detail", "playlist", "7", "playlist", "42", None, "detail"
         ));
         assert!(!detail_response_allowed(
-            current,
-            request,
-            "library",
-            "",
-            "",
-            "playlist",
-            "42",
-            None,
-            "home"
+            current, request, "library", "", "", "playlist", "42", None, "home"
         ));
         generation.fetch_add(1, Ordering::Relaxed);
         assert!(!detail_response_allowed(
@@ -10501,9 +10452,7 @@ mod tests {
             (true, 180.0)
         );
         assert_eq!(
-            detail_header_presentation(
-                "detail", "playlist", "41", "playlist", "42", 180.0, 64.0
-            ),
+            detail_header_presentation("detail", "playlist", "41", "playlist", "42", 180.0, 64.0),
             (false, 64.0)
         );
         assert_eq!(
@@ -10564,11 +10513,23 @@ mod tests {
 
     #[test]
     fn qr_poll_committed_login_wins_over_stale_generation() {
-        assert_eq!(qr_poll_decision(true, false, 800), QrPollDecision::ApplyLogin);
-        assert_eq!(qr_poll_decision(true, true, 803), QrPollDecision::ApplyLogin);
+        assert_eq!(
+            qr_poll_decision(true, false, 800),
+            QrPollDecision::ApplyLogin
+        );
+        assert_eq!(
+            qr_poll_decision(true, true, 803),
+            QrPollDecision::ApplyLogin
+        );
         assert_eq!(qr_poll_decision(false, false, 801), QrPollDecision::Ignore);
-        assert_eq!(qr_poll_decision(false, true, 801), QrPollDecision::UpdateContinue);
-        assert_eq!(qr_poll_decision(false, true, 800), QrPollDecision::UpdateStop);
+        assert_eq!(
+            qr_poll_decision(false, true, 801),
+            QrPollDecision::UpdateContinue
+        );
+        assert_eq!(
+            qr_poll_decision(false, true, 800),
+            QrPollDecision::UpdateStop
+        );
     }
 
     #[test]

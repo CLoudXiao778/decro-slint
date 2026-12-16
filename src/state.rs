@@ -114,7 +114,8 @@ fn merge_cookie_lines_into_jar(
         let stale_auth = auth
             && ((live_non_empty
                 && !value.is_empty()
-                && live_header.and_then(|header| crate::cookie_policy::cookie_value(header, name))
+                && live_header
+                    .and_then(|header| crate::cookie_policy::cookie_value(header, name))
                     != Some(value))
                 || (!live_non_empty && !persistence_allowed));
         if stale_auth {
@@ -439,7 +440,9 @@ mod tests {
         assert!(allowed("https://music.163.com/api/cloudsearch/pc"));
         assert!(allowed("https://interface.music.163.com/eapi/path"));
         assert!(allowed("https://p1.music.126.net/cover.jpg"));
-        assert!(allowed("https://clientlog.music.163.com/eapi/feedback/weblog"));
+        assert!(allowed(
+            "https://clientlog.music.163.com/eapi/feedback/weblog"
+        ));
         assert!(!allowed("http://music.163.com/api/cloudsearch/pc"));
         assert!(!allowed("https://localhost/secret"));
         assert!(!allowed("https://127.0.0.1/secret"));
@@ -494,13 +497,8 @@ mod tests {
     #[test]
     fn merge_allows_auth_update_when_no_live_jar_but_not_after_logout() {
         let mut jar = crate::cookie_policy::cookie_map("MUSIC_U=old");
-        let outcome = merge_cookie_lines_into_jar(
-            &mut jar,
-            "MUSIC_U=new; Path=/",
-            1_700_000_000,
-            None,
-            true,
-        );
+        let outcome =
+            merge_cookie_lines_into_jar(&mut jar, "MUSIC_U=new; Path=/", 1_700_000_000, None, true);
         assert!(outcome.auth_changed);
         assert_eq!(outcome.auth_updates.len(), 1);
         assert_eq!(outcome.auth_updates[0].0, "MUSIC_U");

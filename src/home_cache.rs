@@ -84,11 +84,7 @@ pub fn save(cache: &CachedHome) {
         let temporary = path.with_extension(format!("json.tmp.{}", rand::random::<u64>()));
         if let Err(error) = fs::write(&temporary, &text) {
             let _ = fs::remove_file(&temporary);
-            crate::logger::log(
-                "warn",
-                "home",
-                &format!("write home cache failed: {error}"),
-            );
+            crate::logger::log("warn", "home", &format!("write home cache failed: {error}"));
         } else if fs::rename(&temporary, &path).is_err() {
             let _ = fs::remove_file(&temporary);
         }
@@ -240,10 +236,8 @@ mod tests {
 
     #[test]
     fn stale_day_cache_still_matches_same_account() {
-        let mut cached = CachedHome::from_home(
-            "account-1",
-            &home(vec![track("n1")], vec![track("d1")]),
-        );
+        let mut cached =
+            CachedHome::from_home("account-1", &home(vec![track("n1")], vec![track("d1")]));
         cached.date = "2000-01-01".to_string();
         assert!(cached.matches("account-1"));
         assert!(!cached.matches("account-2"));

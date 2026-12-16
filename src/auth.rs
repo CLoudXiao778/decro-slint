@@ -373,7 +373,8 @@ async fn fetch_account(state: &AppState, cookies: &str) -> Result<Option<Account
     let bytes = crate::libnetease::read_response_limited(response, MAX_ACCOUNT_RESPONSE_BYTES)
         .await
         .map_err(|e| format!("账号信息读取失败: {e}"))?;
-    let json: Value = serde_json::from_slice(&bytes).map_err(|e| format!("账号信息格式异常: {e}"))?;
+    let json: Value =
+        serde_json::from_slice(&bytes).map_err(|e| format!("账号信息格式异常: {e}"))?;
     let result = classify_account_payload(status.as_u16(), &json);
     if let Err(error) = &result {
         crate::logger::log("warn", "auth", &format!("account check failed: {error}"));
@@ -393,11 +394,8 @@ async fn fetch_account(state: &AppState, cookies: &str) -> Result<Option<Account
             request_epoch,
         ) {
             let merge_epoch = crate::state::cookie_epoch();
-            if state.merge_set_cookie_locked(
-                &filtered.kept,
-                "/api/nuser/account/get",
-                merge_epoch,
-            ) {
+            if state.merge_set_cookie_locked(&filtered.kept, "/api/nuser/account/get", merge_epoch)
+            {
                 persist_state_cookies_locked(state);
             }
         }
@@ -424,7 +422,8 @@ async fn fetch_account_quiet(state: &AppState, cookies: &str) -> Result<Option<A
     let bytes = crate::libnetease::read_response_limited(response, MAX_ACCOUNT_RESPONSE_BYTES)
         .await
         .map_err(|e| format!("账号信息读取失败: {e}"))?;
-    let json: Value = serde_json::from_slice(&bytes).map_err(|e| format!("账号信息格式异常: {e}"))?;
+    let json: Value =
+        serde_json::from_slice(&bytes).map_err(|e| format!("账号信息格式异常: {e}"))?;
     classify_account_payload(status.as_u16(), &json)
 }
 
@@ -799,11 +798,7 @@ fn recovery_write_allowed(
 
 /// A successful web refresh may clear the explicit-expiry marker only after
 /// the session epoch and auth cookie were re-checked.
-fn should_clear_session_expired(
-    current_epoch: u64,
-    expected_epoch: u64,
-    has_auth: bool,
-) -> bool {
+fn should_clear_session_expired(current_epoch: u64, expected_epoch: u64, has_auth: bool) -> bool {
     current_epoch == expected_epoch && has_auth
 }
 
@@ -895,9 +890,7 @@ fn commit_refreshed_cookies(
     expected_cookie_epoch: Option<u64>,
 ) -> RefreshCommit {
     let _auth = crate::state::lock_auth_commit();
-    if state.session_epoch() != expected_session_epoch
-        || SESSION_EXPIRED.load(Ordering::Relaxed)
-    {
+    if state.session_epoch() != expected_session_epoch || SESSION_EXPIRED.load(Ordering::Relaxed) {
         crate::logger::log(
             "info",
             "auth",
@@ -1129,11 +1122,7 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
         // Record the attempt before the network call: a rejected/transient
         // refresh must not be retried every heartbeat.
         mark_refresh_attempt();
-        (
-            before,
-            state.session_epoch(),
-            crate::state::cookie_epoch(),
-        )
+        (before, state.session_epoch(), crate::state::cookie_epoch())
     };
     let has_music_r_u = has_cookie(&before, "MUSIC_R_U");
     crate::logger::log(
@@ -1310,8 +1299,7 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
                 Ok(Some(account)) => {
                     let allowed = {
                         let _auth = crate::state::lock_auth_commit();
-                        if state.session_epoch() != epoch
-                            || SESSION_EXPIRED.load(Ordering::Relaxed)
+                        if state.session_epoch() != epoch || SESSION_EXPIRED.load(Ordering::Relaxed)
                         {
                             false
                         } else {
@@ -1351,9 +1339,7 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
                     };
                 }
                 Err(error) => {
-                    if state.session_epoch() != epoch
-                        || SESSION_EXPIRED.load(Ordering::Relaxed)
-                    {
+                    if state.session_epoch() != epoch || SESSION_EXPIRED.load(Ordering::Relaxed) {
                         return SessionRefresh::Skipped;
                     }
                     crate::logger::log(
@@ -1381,16 +1367,12 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
             // account before persisting it; otherwise roll the live jar back.
             let candidate = current_cookies(state);
             if candidate != before && has_auth_cookie(&candidate) {
-                if state.session_epoch() != epoch
-                    || SESSION_EXPIRED.load(Ordering::Relaxed)
-                {
+                if state.session_epoch() != epoch || SESSION_EXPIRED.load(Ordering::Relaxed) {
                     return SessionRefresh::Skipped;
                 }
                 let expected_account = state.account();
                 let validated = fetch_account_quiet(state, &candidate).await;
-                if state.session_epoch() != epoch
-                    || SESSION_EXPIRED.load(Ordering::Relaxed)
-                {
+                if state.session_epoch() != epoch || SESSION_EXPIRED.load(Ordering::Relaxed) {
                     crate::logger::log(
                         "info",
                         "auth",
@@ -1401,8 +1383,7 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
                 if rotation_validation_matches(expected_account.as_ref(), &validated) {
                     let outcome = {
                         let _auth = crate::state::lock_auth_commit();
-                        if state.session_epoch() != epoch
-                            || SESSION_EXPIRED.load(Ordering::Relaxed)
+                        if state.session_epoch() != epoch || SESSION_EXPIRED.load(Ordering::Relaxed)
                         {
                             RefreshCommit::Skipped
                         } else {
@@ -1430,8 +1411,7 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
                 } else {
                     let rolled_back = {
                         let _auth = crate::state::lock_auth_commit();
-                        if state.session_epoch() != epoch
-                            || SESSION_EXPIRED.load(Ordering::Relaxed)
+                        if state.session_epoch() != epoch || SESSION_EXPIRED.load(Ordering::Relaxed)
                         {
                             false
                         } else {
@@ -1495,8 +1475,8 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
                     note_refresh_failure("token-rejected-web-unchanged");
                 }
                 Err(error) => {
-                    let changed = state.session_epoch() != epoch
-                        || SESSION_EXPIRED.load(Ordering::Relaxed);
+                    let changed =
+                        state.session_epoch() != epoch || SESSION_EXPIRED.load(Ordering::Relaxed);
                     let detail = error.message().to_string();
                     match classify_web_refresh_error(error, changed) {
                         SessionRefresh::Transient { message } => {
@@ -1890,7 +1870,11 @@ pub async fn maintain_session(state: &AppState) {
     if state.account().is_none() {
         let cookies = current_cookies(state);
         if !has_auth_cookie(&cookies) {
-            crate::logger::log("debug", "auth", "heartbeat recovery skipped: no auth cookie");
+            crate::logger::log(
+                "debug",
+                "auth",
+                "heartbeat recovery skipped: no auth cookie",
+            );
             return;
         }
         match fetch_account(state, &cookies).await {
@@ -2193,11 +2177,7 @@ pub async fn recover_account(state: &AppState) -> Option<Account> {
         live
     };
     if !has_auth_cookie(&kept) {
-        crate::logger::log(
-            "info",
-            "auth",
-            "account recovery discarded: no auth cookie",
-        );
+        crate::logger::log("info", "auth", "account recovery discarded: no auth cookie");
         return None;
     }
     state.set_session_locked(Some(kept), Some(account.clone()));
@@ -2839,10 +2819,10 @@ mod tests {
     use super::{
         classify_account_payload, classify_refresh, classify_restore_outcome,
         classify_web_refresh_error, cookie_summary, expire_allowed, has_cookie,
-        normalize_cookie_input, null_account_outcome, recovery_write_allowed,
-        refresh_backoff_secs, resolve_status_after_race, rotation_validation_matches,
-        should_clear_session_expired, status_after_expire_attempt, web_refresh_is_success,
-        NullAccountOutcome, RefreshClass, SessionRefresh, SessionStatus, WebRefreshError,
+        normalize_cookie_input, null_account_outcome, recovery_write_allowed, refresh_backoff_secs,
+        resolve_status_after_race, rotation_validation_matches, should_clear_session_expired,
+        status_after_expire_attempt, web_refresh_is_success, NullAccountOutcome, RefreshClass,
+        SessionRefresh, SessionStatus, WebRefreshError,
     };
     use crate::state::Account;
     use serde_json::json;
@@ -3186,10 +3166,7 @@ mod tests {
             SessionRefresh::Transient { .. }
         ));
         assert!(matches!(
-            classify_web_refresh_error(
-                WebRefreshError::Transient("timeout".to_string()),
-                true
-            ),
+            classify_web_refresh_error(WebRefreshError::Transient("timeout".to_string()), true),
             SessionRefresh::Skipped
         ));
         assert!(matches!(

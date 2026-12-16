@@ -765,14 +765,26 @@ mod tests {
 
     #[test]
     fn empty_buffer_end_reason_prefers_decode_failure_on_error() {
-        assert_eq!(end_reason_for_empty_buffer(true, true, false), Some(EndReason::DecodeFailed));
-        assert_eq!(end_reason_for_empty_buffer(true, true, true), Some(EndReason::DecodeFailed));
+        assert_eq!(
+            end_reason_for_empty_buffer(true, true, false),
+            Some(EndReason::DecodeFailed)
+        );
+        assert_eq!(
+            end_reason_for_empty_buffer(true, true, true),
+            Some(EndReason::DecodeFailed)
+        );
     }
 
     #[test]
     fn empty_buffer_end_reason_uses_natural_end_without_error() {
-        assert_eq!(end_reason_for_empty_buffer(true, false, true), Some(EndReason::Eof));
-        assert_eq!(end_reason_for_empty_buffer(true, false, false), Some(EndReason::DecodeFailed));
+        assert_eq!(
+            end_reason_for_empty_buffer(true, false, true),
+            Some(EndReason::Eof)
+        );
+        assert_eq!(
+            end_reason_for_empty_buffer(true, false, false),
+            Some(EndReason::DecodeFailed)
+        );
     }
 
     #[test]

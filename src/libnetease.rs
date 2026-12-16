@@ -639,8 +639,8 @@ pub fn report_play_start_with_cookies(
         .map_err(|error| format!("播放上报失败: {error}"))?;
     let status = response.status();
     const MAX_REPORT_RESPONSE_BYTES: usize = 1024 * 1024;
-    let bytes = read_blocking_response_limited(response, MAX_REPORT_RESPONSE_BYTES)
-        .map_err(|error| {
+    let bytes =
+        read_blocking_response_limited(response, MAX_REPORT_RESPONSE_BYTES).map_err(|error| {
             if error == RESPONSE_TOO_LARGE {
                 "播放上报响应过大".to_string()
             } else {
@@ -1445,12 +1445,7 @@ mod tests {
     #[test]
     fn make_response_keeps_body_pointer_and_length_consistent() {
         let body = br#"{"code":200}"#;
-        let response = make_response(
-            200,
-            body.to_vec(),
-            Some("MUSIC_U=next".to_string()),
-            None,
-        );
+        let response = make_response(200, body.to_vec(), Some("MUSIC_U=next".to_string()), None);
         assert!(!response.is_null());
         unsafe {
             assert_eq!((*response).status, 200);
@@ -1479,9 +1474,8 @@ mod tests {
         assert!(capture_deferred_set_cookies("MUSIC_U=next; Path=/"));
         assert!(capture_deferred_set_cookies("__csrf=next"));
         assert!(capture_deferred_set_cookies(""));
-        let captured = QR_SET_COOKIE_CAPTURE.with(|slot| {
-            slot.borrow_mut().take().unwrap_or_default()
-        });
+        let captured =
+            QR_SET_COOKIE_CAPTURE.with(|slot| slot.borrow_mut().take().unwrap_or_default());
         assert_eq!(captured, "MUSIC_U=next; Path=/\n__csrf=next");
         assert!(!capture_deferred_set_cookies("NMTID=ignored"));
     }

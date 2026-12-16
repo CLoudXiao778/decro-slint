@@ -1313,11 +1313,7 @@ fn playlist_page_more(value: &Value) -> Option<bool> {
     }
 }
 
-fn should_fetch_next_playlist_page(
-    more: Option<bool>,
-    page_len: usize,
-    page_size: usize,
-) -> bool {
+fn should_fetch_next_playlist_page(more: Option<bool>, page_len: usize, page_size: usize) -> bool {
     if page_len == 0 || page_size == 0 {
         return false;
     }
@@ -1397,10 +1393,7 @@ async fn fetch_user_playlists_page(
     get_json(state, "/api/user/playlist", &query).await
 }
 
-async fn fetch_all_user_playlists(
-    state: &AppState,
-    uid: &str,
-) -> Result<Vec<PlaylistDto>, String> {
+async fn fetch_all_user_playlists(state: &AppState, uid: &str) -> Result<Vec<PlaylistDto>, String> {
     let mut pager = UserPlaylistPager::new();
     while let Some(offset) = pager.next_offset() {
         let page = fetch_user_playlists_page(state, uid, offset).await;
@@ -1415,10 +1408,8 @@ pub async fn library_data(state: &AppState) -> Result<LibraryData, String> {
         .ok_or_else(|| "请先登录网易云".to_string())?;
     let uid = account.user_id;
 
-    let (playlists_result, recent_result) = tokio::join!(
-        fetch_all_user_playlists(state, &uid),
-        recent_played(state),
-    );
+    let (playlists_result, recent_result) =
+        tokio::join!(fetch_all_user_playlists(state, &uid), recent_played(state),);
 
     let mut errors = Vec::new();
     let playlists_ok = playlists_result.is_ok();
@@ -2087,10 +2078,7 @@ fn build_lyric_lines(
 /// unmatched original lines keep `translation: None` (extra translations are
 /// dropped). On an exact distance tie the later translation wins, matching
 /// the previous map-based last-write-wins behavior for duplicate timestamps.
-fn merge_translations(
-    original: &[(f64, String)],
-    translated: &[(f64, String)],
-) -> Vec<LyricLine> {
+fn merge_translations(original: &[(f64, String)], translated: &[(f64, String)]) -> Vec<LyricLine> {
     const TRANSLATION_TOLERANCE_SECONDS: f64 = 0.2;
     let mut lines = Vec::with_capacity(original.len());
     let mut next_translation = 0usize;
@@ -2556,10 +2544,7 @@ mod tests {
             .unwrap();
         assert_eq!(pager.next_offset(), Some(2));
         pager
-            .accept_page(Ok(playlist_page(
-                &["p3".to_string()],
-                Some(json!(false)),
-            )))
+            .accept_page(Ok(playlist_page(&["p3".to_string()], Some(json!(false)))))
             .unwrap();
         assert_eq!(pager.next_offset(), None);
         let ids: Vec<String> = pager
@@ -2615,10 +2600,7 @@ mod tests {
     fn playlist_pagination_propagates_mid_page_failure() {
         let mut pager = UserPlaylistPager::new();
         pager
-            .accept_page(Ok(playlist_page(
-                &["p1".to_string()],
-                Some(json!(true)),
-            )))
+            .accept_page(Ok(playlist_page(&["p1".to_string()], Some(json!(true)))))
             .unwrap();
         assert_eq!(pager.next_offset(), Some(1));
         let error = pager
@@ -2713,12 +2695,7 @@ mod tests {
 
     #[test]
     fn lyric_translation_inherits_missing_offset_from_original() {
-        let lines = build_lyric_lines(
-            "[offset:500]\n[00:01.00]hello",
-            "[00:01.00]你好",
-            "",
-            "",
-        );
+        let lines = build_lyric_lines("[offset:500]\n[00:01.00]hello", "[00:01.00]你好", "", "");
         assert_eq!(lines.len(), 1);
         assert!((lines[0].time - 0.5).abs() < 0.001);
         assert_eq!(lines[0].translation.as_deref(), Some("你好"));
@@ -2739,12 +2716,7 @@ mod tests {
 
     #[test]
     fn lyric_translation_uses_own_offset_without_original_offset() {
-        let lines = build_lyric_lines(
-            "[00:01.50]hello",
-            "[offset:-500]\n[00:01.00]你好",
-            "",
-            "",
-        );
+        let lines = build_lyric_lines("[00:01.50]hello", "[offset:-500]\n[00:01.00]你好", "", "");
         assert_eq!(lines.len(), 1);
         assert!((lines[0].time - 1.5).abs() < 0.001);
         assert_eq!(lines[0].translation.as_deref(), Some("你好"));
