@@ -276,7 +276,13 @@ fn write_index(index: &CoverIndex) -> bool {
     };
     let path = index_path();
     let temporary = path.with_extension(format!("json.tmp.{}", rand::random::<u64>()));
-    if fs::write(&temporary, text.as_bytes()).is_err() {
+    if let Err(error) = fs::write(&temporary, text.as_bytes()) {
+        let _ = fs::remove_file(&temporary);
+        crate::logger::log(
+            "warn",
+            "cover",
+            &format!("cover index write failed: {error}"),
+        );
         return false;
     }
     if fs::rename(&temporary, &path).is_err() {

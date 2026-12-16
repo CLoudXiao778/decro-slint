@@ -4,6 +4,7 @@
 //! expects; Decro injects a reqwest-backed transport instead of libcurl.
 //! Only the endpoints Decro needs (QR login, song URL, like) are wrapped here.
 
+use std::cell::RefCell;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
@@ -120,6 +121,39 @@ static CRYPTO_LOCK: Mutex<()> = Mutex::new(());
 static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
 static PENDING_SET_COOKIES: Mutex<Option<PendingSetCookies>> = Mutex::new(None);
 
+/// When active, `qr_check_capture` captures the QR response Set-Cookie headers
+/// instead of letting the transport apply them to the live jar before the 803
+/// login transaction has verified the candidate cookies.
+thread_local! {
+    static QR_SET_COOKIE_CAPTURE: RefCell<Option<String>> = RefCell::new(None);
+}
+
+fn capture_deferred_set_cookies(raw: &str) -> bool {
+    QR_SET_COOKIE_CAPTURE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(buffer) = slot.as_mut() else {
+            return false;
+        };
+        if !raw.trim().is_empty() {
+            if !buffer.is_empty() {
+                buffer.push('\n');
+            }
+            buffer.push_str(raw);
+        }
+        true
+    })
+}
+
+struct QrCaptureGuard;
+
+impl Drop for QrCaptureGuard {
+    fn drop(&mut self) {
+        QR_SET_COOKIE_CAPTURE.with(|slot| {
+            let _ = slot.borrow_mut().take();
+        });
+    }
+}
+
 fn cstring(value: &str) -> CString {
     CString::new(value).unwrap_or_else(|_| CString::new("").expect("empty CString"))
 }
@@ -160,6 +194,7 @@ pub fn set_cookies(cookies: &str) {
 /// Merge a cookie string into the live jar without clearing it first. Used for
 /// the QR 803 response, whose `cookie` field is not always mirrored in
 /// Set-Cookie headers.
+#[allow(dead_code)]
 pub fn merge_cookies(cookies: &str) {
     init();
     let raw = cstring(cookies);
@@ -183,6 +218,7 @@ pub fn cookie_header() -> String {
     }
 }
 
+/// Caller must hold `state::lock_auth_commit()`.
 fn note_set_cookies(value: &str, source: &str, epoch: u64) {
     if value.trim().is_empty() {
         return;
@@ -214,16 +250,26 @@ pub fn take_pending_set_cookies(epoch: u64) -> Option<String> {
     let mut slot = PENDING_SET_COOKIES.lock().ok()?;
     let pending = slot.as_mut()?;
     let before = pending.lines.len();
+    let pending_epoch = pending.epoch;
     let lines = pending.take_if_epoch(epoch);
     if lines.is_none() && before > 0 {
-        crate::logger::log(
-            "info",
-            "auth",
-            &format!(
-                "pending set-cookie discarded: session epoch changed (pending_epoch={})",
-                pending.epoch
-            ),
-        );
+        if pending_epoch > epoch {
+            crate::logger::log(
+                "debug",
+                "auth",
+                &format!(
+                    "pending set-cookie kept newer batch pending_epoch={pending_epoch} caller_epoch={epoch}"
+                ),
+            );
+        } else {
+            crate::logger::log(
+                "info",
+                "auth",
+                &format!(
+                    "pending set-cookie discarded: session epoch changed (pending_epoch={pending_epoch} caller_epoch={epoch})"
+                ),
+            );
+        }
     }
     lines
 }
@@ -269,8 +315,9 @@ pub fn filter_response_set_cookies(
     request_authenticated: bool,
     request_epoch: u64,
 ) -> FilteredSetCookies {
-    let current_epoch = state::cookie_epoch();
-    let current_authenticated = state::cookie_session_authenticated();
+    let snapshot = state::cookie_snapshot();
+    let current_epoch = snapshot.epoch;
+    let current_authenticated = snapshot.authenticated;
     let filtered = cookie_policy::filter_set_cookies(
         raw,
         &CookieFilterContext {
@@ -299,18 +346,39 @@ pub fn filter_response_set_cookies(
     filtered
 }
 
-/// Commit filtered lines to the pending Rust mirror. If an auth cookie was
-/// kept, bump the cookie epoch first so every response already in flight is
-/// discarded instead of rotating the new session back.
-pub fn commit_response_set_cookies(filtered: &FilteredSetCookies, source: &str) {
+/// Apply filtered lines to the live C jar and queue them for the Rust mirror,
+/// but only if the session epoch still matches the request that produced them.
+/// Caller must hold `state::lock_auth_commit()`.
+pub(crate) fn apply_filtered_response_cookies_locked(
+    filtered: &FilteredSetCookies,
+    source: &str,
+    request_epoch: u64,
+) -> bool {
     if filtered.kept.trim().is_empty() {
-        return;
+        return false;
     }
+    let snapshot = state::cookie_snapshot();
+    if snapshot.epoch != request_epoch {
+        crate::logger::log(
+            "info",
+            "auth",
+            &format!(
+                "set-cookie dropped source={source} reason=epoch-changed request_epoch={request_epoch} current_epoch={}",
+                snapshot.epoch
+            ),
+        );
+        return false;
+    }
+    let mut epoch = snapshot.epoch;
     if filtered.has_auth_update() {
-        state::begin_cookie_session(true);
+        // Bump before writing the jar/pending so every response already in
+        // flight is discarded instead of rotating the new session back.
+        state::begin_cookie_session_locked(true);
+        epoch = state::cookie_snapshot().epoch;
     }
-    let epoch = state::cookie_epoch();
+    apply_set_cookies(&filtered.kept);
     note_set_cookies(&filtered.kept, source, epoch);
+    true
 }
 
 /// Apply filtered lines to the live C jar and queue them for the Rust mirror,
@@ -320,23 +388,8 @@ pub fn apply_filtered_response_cookies(
     source: &str,
     request_epoch: u64,
 ) -> bool {
-    if filtered.kept.trim().is_empty() {
-        return false;
-    }
-    if state::cookie_epoch() != request_epoch {
-        crate::logger::log(
-            "info",
-            "auth",
-            &format!(
-                "set-cookie dropped source={source} reason=epoch-changed request_epoch={request_epoch} current_epoch={}",
-                state::cookie_epoch()
-            ),
-        );
-        return false;
-    }
-    apply_set_cookies(&filtered.kept);
-    commit_response_set_cookies(filtered, source);
-    true
+    let _guard = state::lock_auth_commit();
+    apply_filtered_response_cookies_locked(filtered, source, request_epoch)
 }
 
 fn cookie_pairs(header: &str) -> Vec<(String, String)> {
@@ -395,20 +448,89 @@ fn unix_seconds() -> u64 {
         .unwrap_or(0)
 }
 
+const RESPONSE_TOO_LARGE: &str = "response too large";
+
+/// Append `chunk` only when the cumulative body length stays within `limit`.
+fn append_limited(out: &mut Vec<u8>, chunk: &[u8], limit: usize) -> bool {
+    if out.len().saturating_add(chunk.len()) > limit {
+        return false;
+    }
+    out.extend_from_slice(chunk);
+    true
+}
+
+/// Stream an async response body with a hard cap on the decompressed bytes.
+pub(crate) async fn read_response_limited(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(RESPONSE_TOO_LARGE.to_string());
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+        if !append_limited(&mut out, &chunk, limit) {
+            return Err(RESPONSE_TOO_LARGE.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// Blocking counterpart used by the C transport and the play reporter.
+fn read_blocking_response_limited(
+    mut response: reqwest::blocking::Response,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(RESPONSE_TOO_LARGE.to_string());
+    }
+    let mut out = Vec::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let read = response
+            .read(&mut buffer)
+            .map_err(|error| error.to_string())?;
+        if read == 0 {
+            break;
+        }
+        if !append_limited(&mut out, &buffer[..read], limit) {
+            return Err(RESPONSE_TOO_LARGE.to_string());
+        }
+    }
+    Ok(out)
+}
+
 /// Report a "startplay" event to NetEase's desktop log endpoint. This is what
 /// updates the account's 最近播放 list; the old `/weapi/feedback/weblog`
 /// endpoint returns success but is silently discarded by the server.
 pub fn report_play_start(id: &str, source_id: &str) -> Result<(), String> {
+    let raw_cookie = cookie_header();
+    report_play_start_with_cookies(id, source_id, &raw_cookie)
+}
+
+/// Report with a previously captured raw cookie header. This path never reads
+/// the live C cookie jar, so a retried report cannot be attributed to a newly
+/// logged-in account after the original session ends.
+pub fn report_play_start_with_cookies(
+    id: &str,
+    source_id: &str,
+    raw_cookie: &str,
+) -> Result<(), String> {
     init();
     if id.is_empty() || !id.chars().all(|character| character.is_ascii_digit()) {
         return Err("无效的歌曲 ID".to_string());
     }
-
-    let raw_cookie = cookie_header();
     if raw_cookie.trim().is_empty() {
         return Err("请先登录网易云".to_string());
     }
-    let mut cookies = cookie_pairs(&raw_cookie);
+    let mut cookies = cookie_pairs(raw_cookie);
     let music_u = cookie_value(&cookies, "MUSIC_U").unwrap_or("").to_string();
     let music_a = cookie_value(&cookies, "MUSIC_A").unwrap_or("").to_string();
     if music_u.is_empty() && music_a.is_empty() {
@@ -516,14 +638,20 @@ pub fn report_play_start(id: &str, source_id: &str) -> Result<(), String> {
         .send()
         .map_err(|error| format!("播放上报失败: {error}"))?;
     let status = response.status();
-    let text = response
-        .text()
-        .map_err(|error| format!("播放上报响应读取失败: {error}"))?;
+    const MAX_REPORT_RESPONSE_BYTES: usize = 1024 * 1024;
+    let bytes =
+        read_blocking_response_limited(response, MAX_REPORT_RESPONSE_BYTES).map_err(|error| {
+            if error == RESPONSE_TOO_LARGE {
+                "播放上报响应过大".to_string()
+            } else {
+                format!("播放上报响应读取失败: {error}")
+            }
+        })?;
     if !status.is_success() {
         return Err(format!("播放上报失败: HTTP {status}"));
     }
     let json: Value =
-        serde_json::from_str(&text).map_err(|error| format!("播放上报响应格式异常: {error}"))?;
+        serde_json::from_slice(&bytes).map_err(|error| format!("播放上报响应格式异常: {error}"))?;
     let code = json.get("code").and_then(Value::as_i64).unwrap_or(200);
     if code != 200 {
         let message = json
@@ -571,9 +699,21 @@ pub fn qr_start() -> Result<(String, String), String> {
     }
 }
 
+#[allow(dead_code)]
 pub fn qr_check(unikey: &str) -> Result<(i32, String), String> {
+    qr_check_capture(unikey).map(|(code, body, _)| (code, body))
+}
+
+/// Poll the QR login state while capturing the response `Set-Cookie` headers
+/// instead of letting the transport mutate the live jar. The 803 login path
+/// builds and validates a local candidate before committing it atomically.
+pub fn qr_check_capture(unikey: &str) -> Result<(i32, String, String), String> {
     init();
-    unsafe {
+    QR_SET_COOKIE_CAPTURE.with(|slot| {
+        *slot.borrow_mut() = Some(String::new());
+    });
+    let _guard = QrCaptureGuard;
+    let result = unsafe {
         let mut code = 0.0f64;
         let mut body_len = 0usize;
         let body_ptr = ne_qr_check(cstring(unikey).as_ptr(), &mut code, &mut body_len);
@@ -584,10 +724,13 @@ pub fn qr_check(unikey: &str) -> Result<(i32, String), String> {
             &format!("check body_len={} code={code:.0}", body.len()),
         );
         if body.is_empty() {
-            return Err("网易云登录状态响应为空".to_string());
+            Err("网易云登录状态响应为空".to_string())
+        } else {
+            Ok((code as i32, body))
         }
-        Ok((code as i32, body))
-    }
+    }?;
+    let captured = QR_SET_COOKIE_CAPTURE.with(|slot| slot.borrow_mut().take().unwrap_or_default());
+    Ok((result.0, result.1, captured))
 }
 
 fn value_i64(value: &Value) -> Option<i64> {
@@ -911,6 +1054,12 @@ fn qr_error(body: &str, code: f64, fallback: &str) -> String {
         })
 }
 
+/// A response with HTTP status 0 carrying error text is a transport/local
+/// failure, never a usable business response (even if `code` is non-zero).
+fn is_transport_error(http_status: i64, err: &str) -> bool {
+    http_status == 0 && !err.is_empty()
+}
+
 unsafe fn take_resp_full(resp: *mut NeResp) -> Result<(i64, i64, String, String), String> {
     if resp.is_null() {
         return Err("libnetease 返回空响应".to_string());
@@ -938,7 +1087,7 @@ unsafe fn take_resp_full(resp: *mut NeResp) -> Result<(i64, i64, String, String)
     let code = (*resp).code as i64;
     let http_status = (*resp).http_status as i64;
     ne_resp_free(resp);
-    if code == 0 && http_status == 0 && !err.is_empty() {
+    if is_transport_error(http_status, &err) {
         return Err(err);
     }
     Ok((code, http_status, err, body))
@@ -969,7 +1118,16 @@ unsafe fn read_c_string(ptr: *const c_char) -> String {
 fn client() -> &'static reqwest::blocking::Client {
     CLIENT.get_or_init(|| {
         reqwest::blocking::Client::builder()
-            .redirect(reqwest::redirect::Policy::limited(8))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 8 {
+                    return attempt.error("too many redirects");
+                }
+                if crate::state::is_allowed_redirect_target(attempt.url()) {
+                    attempt.follow()
+                } else {
+                    attempt.stop()
+                }
+            }))
             .timeout(std::time::Duration::from_secs(20))
             .gzip(true)
             .build()
@@ -1064,40 +1222,32 @@ unsafe fn transport_impl(
                 .filter(|value| !value.is_empty())
                 .collect::<Vec<_>>()
                 .join("\n");
-            let filtered = if set_cookies.trim().is_empty() {
-                FilteredSetCookies::default()
-            } else {
-                filter_response_set_cookies(
-                    &set_cookies,
-                    &safe_url,
-                    request_authenticated,
-                    request_epoch,
-                )
-            };
-            // Apply inside the transport, before returning, so the C response
-            // layer has nothing left to apply after the policy decision.
-            apply_filtered_response_cookies(&filtered, &safe_url, request_epoch);
-            const MAX_TRANSPORT_BYTES: usize = 16 * 1024 * 1024;
-            if response
-                .content_length()
-                .is_some_and(|len| len > MAX_TRANSPORT_BYTES as u64)
-            {
-                return make_response(
-                    status,
-                    Vec::new(),
-                    None,
-                    Some("response too large".to_string()),
-                );
+            // QR polling captures Set-Cookie for the 803 transaction instead
+            // of mutating the live jar before validation.
+            if !capture_deferred_set_cookies(&set_cookies) {
+                let filtered = if set_cookies.trim().is_empty() {
+                    FilteredSetCookies::default()
+                } else {
+                    filter_response_set_cookies(
+                        &set_cookies,
+                        &safe_url,
+                        request_authenticated,
+                        request_epoch,
+                    )
+                };
+                // Apply inside the transport, before returning, so the C
+                // response layer has nothing left to apply after the policy
+                // decision.
+                apply_filtered_response_cookies(&filtered, &safe_url, request_epoch);
             }
-            match response.bytes() {
-                Ok(bytes) if bytes.len() <= MAX_TRANSPORT_BYTES => {
-                    make_response(status, bytes.to_vec(), None, None)
-                }
-                Ok(_) => make_response(
+            const MAX_TRANSPORT_BYTES: usize = 16 * 1024 * 1024;
+            match read_blocking_response_limited(response, MAX_TRANSPORT_BYTES) {
+                Ok(bytes) => make_response(status, bytes, None, None),
+                Err(error) if error == RESPONSE_TOO_LARGE => make_response(
                     status,
                     Vec::new(),
                     None,
-                    Some("response too large".to_string()),
+                    Some(RESPONSE_TOO_LARGE.to_string()),
                 ),
                 Err(error) => make_response(
                     status,
@@ -1123,15 +1273,37 @@ fn make_response(
     err: Option<String>,
 ) -> *mut NeHttpResp {
     unsafe {
+        // Any required allocation failing yields a NULL response: the C caller
+        // (finish in request.c) turns NULL into a transport error, which is
+        // safer than a partial response (e.g. NULL body with body_len != 0 or
+        // a dropped err string that would look like an empty HTTP 200).
         let body_ptr = alloc_bytes(&body);
-        let err_ptr = err
-            .as_deref()
-            .map(|value| alloc_c_string(value))
-            .unwrap_or(ptr::null_mut());
-        let cookies_ptr = set_cookies
-            .as_deref()
-            .map(|value| alloc_c_string(value))
-            .unwrap_or(ptr::null_mut());
+        if body_ptr.is_null() {
+            return ptr::null_mut();
+        }
+        let err_ptr = match err.as_deref() {
+            Some(value) => {
+                let allocated = alloc_c_string(value);
+                if allocated.is_null() {
+                    decro_free(body_ptr as *mut c_void);
+                    return ptr::null_mut();
+                }
+                allocated
+            }
+            None => ptr::null_mut(),
+        };
+        let cookies_ptr = match set_cookies.as_deref() {
+            Some(value) => {
+                let allocated = alloc_c_string(value);
+                if allocated.is_null() {
+                    decro_free(body_ptr as *mut c_void);
+                    decro_free(err_ptr as *mut c_void);
+                    return ptr::null_mut();
+                }
+                allocated
+            }
+            None => ptr::null_mut(),
+        };
         let response = decro_alloc(std::mem::size_of::<NeHttpResp>()) as *mut NeHttpResp;
         if response.is_null() {
             decro_free(body_ptr as *mut c_void);
@@ -1169,8 +1341,12 @@ unsafe fn alloc_c_string(value: &str) -> *mut c_char {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_song_url_response, qr_error};
+    use super::{
+        append_limited, capture_deferred_set_cookies, decro_free, is_transport_error,
+        make_response, parse_song_url_response, qr_error, QR_SET_COOKIE_CAPTURE,
+    };
     use serde_json::json;
+    use std::ffi::{c_void, CStr};
 
     #[test]
     fn qr_462_is_reported_as_a_retryable_challenge() {
@@ -1237,5 +1413,91 @@ mod tests {
         });
         let error = parse_song_url_response("4", &response, "exhigh", 200).unwrap_err();
         assert!(error.contains("资源不存在"));
+    }
+
+    #[test]
+    fn append_limited_accepts_exact_limit_and_rejects_overflow() {
+        let mut out = Vec::new();
+        assert!(append_limited(&mut out, b"abc", 5));
+        assert!(append_limited(&mut out, b"de", 5));
+        assert_eq!(out, b"abcde");
+        assert!(!append_limited(&mut out, b"f", 5));
+        assert_eq!(out, b"abcde");
+
+        let mut single = Vec::new();
+        assert!(!append_limited(&mut single, b"abcdef", 5));
+        assert!(single.is_empty());
+
+        let mut zero = Vec::new();
+        assert!(append_limited(&mut zero, b"", 0));
+        assert!(!append_limited(&mut zero, b"x", 0));
+    }
+
+    #[test]
+    fn transport_error_requires_zero_http_status_and_error_text() {
+        assert!(is_transport_error(0, "encode failed"));
+        assert!(is_transport_error(0, "transport request failed: timeout"));
+        assert!(!is_transport_error(0, ""));
+        assert!(!is_transport_error(200, ""));
+        assert!(!is_transport_error(200, "unexpected body text"));
+    }
+
+    #[test]
+    fn make_response_keeps_body_pointer_and_length_consistent() {
+        let body = br#"{"code":200}"#;
+        let response = make_response(200, body.to_vec(), Some("MUSIC_U=next".to_string()), None);
+        assert!(!response.is_null());
+        unsafe {
+            assert_eq!((*response).status, 200);
+            assert_eq!((*response).body_len, body.len());
+            assert!(!(*response).body.is_null());
+            assert_eq!(
+                CStr::from_ptr((*response).body).to_str().unwrap(),
+                r#"{"code":200}"#
+            );
+            assert!((*response).err.is_null());
+            assert_eq!(
+                CStr::from_ptr((*response).set_cookies).to_str().unwrap(),
+                "MUSIC_U=next"
+            );
+            decro_free((*response).body as *mut c_void);
+            decro_free((*response).set_cookies as *mut c_void);
+            decro_free(response as *mut c_void);
+        }
+    }
+
+    #[test]
+    fn qr_set_cookie_capture_accumulates_without_applying() {
+        QR_SET_COOKIE_CAPTURE.with(|slot| {
+            *slot.borrow_mut() = Some(String::new());
+        });
+        assert!(capture_deferred_set_cookies("MUSIC_U=next; Path=/"));
+        assert!(capture_deferred_set_cookies("__csrf=next"));
+        assert!(capture_deferred_set_cookies(""));
+        let captured =
+            QR_SET_COOKIE_CAPTURE.with(|slot| slot.borrow_mut().take().unwrap_or_default());
+        assert_eq!(captured, "MUSIC_U=next; Path=/\n__csrf=next");
+        assert!(!capture_deferred_set_cookies("NMTID=ignored"));
+    }
+
+    #[test]
+    fn make_response_preserves_error_text_with_terminal_nul() {
+        let response = make_response(0, Vec::new(), None, Some("transport error".to_string()));
+        assert!(!response.is_null());
+        unsafe {
+            assert_eq!((*response).status, 0);
+            assert_eq!((*response).body_len, 0);
+            assert!(!(*response).body.is_null());
+            assert_eq!(*((*response).body as *const u8), 0);
+            assert!(!(*response).err.is_null());
+            assert_eq!(
+                CStr::from_ptr((*response).err).to_str().unwrap(),
+                "transport error"
+            );
+            assert!((*response).set_cookies.is_null());
+            decro_free((*response).body as *mut c_void);
+            decro_free((*response).err as *mut c_void);
+            decro_free(response as *mut c_void);
+        }
     }
 }

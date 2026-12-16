@@ -52,6 +52,52 @@ pub fn natural_end(position: f32, duration: Option<f32>) -> bool {
     }
 }
 
+/// Decide what an empty prefetch buffer means once the decoder reports
+/// `finished`. `natural` is computed from the produced position vs. duration;
+/// a decoder error (spawn failure / abnormal exit) always counts as a decode
+/// failure, never as an endless silence stream or a natural EOF.
+fn end_reason_for_empty_buffer(
+    finished: bool,
+    has_error: bool,
+    natural: bool,
+) -> Option<EndReason> {
+    if !finished {
+        None
+    } else if has_error || !natural {
+        Some(EndReason::DecodeFailed)
+    } else {
+        Some(EndReason::Eof)
+    }
+}
+
+/// Return the pending applied seek if its sequence has not been consumed by
+/// the source yet. Sequences are monotonic, so `<=` means already applied.
+fn pending_applied_seek(applied: Option<(u64, f64)>, last_applied_seq: u64) -> Option<(u64, f64)> {
+    match applied {
+        Some((seq, target)) if seq > last_applied_seq => Some((seq, target)),
+        _ => None,
+    }
+}
+
+/// Target position (seconds) the source must reset to after a successful
+/// `try_seek`. `None` means the real-time callback already reconciled this
+/// seek through `applied_seek` while the caller was waiting, so resetting
+/// again would discard buffered samples and break position accounting.
+fn seek_reset_target(
+    seq: u64,
+    last_applied_seq: u64,
+    applied: Option<(u64, f64)>,
+    requested_secs: f64,
+) -> Option<f64> {
+    if seq <= last_applied_seq {
+        return None;
+    }
+    match pending_applied_seek(applied, last_applied_seq) {
+        Some((applied_seq, target)) if applied_seq == seq => Some(target),
+        _ => Some(requested_secs),
+    }
+}
+
 struct State {
     samples: VecDeque<i16>,
     finished: bool,
@@ -61,6 +107,17 @@ struct State {
     seek_seq: u64,
     seek_done_seq: u64,
     seek_result: Option<Result<(), String>>,
+    /// True once the decoder thread has exited (normally, via panic, or
+    /// because it failed to spawn). No seek can be serviced after this.
+    exited: bool,
+    /// Sequence of a seek whose caller gave up after `SEEK_TIMEOUT`; the
+    /// decoder thread does not publish a wait result for it and the source
+    /// reconciles a late success through `applied_seek` instead.
+    abandoned_seek_seq: Option<u64>,
+    /// Sequence and target seconds of the most recent seek the decoder
+    /// actually committed to the stream. A caller that timed out consumes
+    /// this on the next buffer refill to realign its position estimate.
+    applied_seek: Option<(u64, f64)>,
 }
 
 struct Shared {
@@ -95,6 +152,9 @@ pub struct PrefetchSource {
     /// post-EOF position tracking.
     base_position: f64,
     emitted_samples: u64,
+    /// Highest seek sequence whose local reset/position accounting has already
+    /// been applied on this source (either by `try_seek` or by the callback).
+    last_applied_seek_seq: u64,
 }
 
 impl PrefetchSource {
@@ -121,6 +181,9 @@ impl PrefetchSource {
                 seek_seq: 0,
                 seek_done_seq: 0,
                 seek_result: None,
+                exited: false,
+                abandoned_seek_seq: None,
+                applied_seek: None,
             }),
             wake: Condvar::new(),
             capacity_samples,
@@ -135,6 +198,7 @@ impl PrefetchSource {
             if let Ok(mut state) = shared.state.lock() {
                 state.error = Some(format!("解码缓冲线程启动失败: {error}"));
                 state.finished = true;
+                state.exited = true;
             }
             crate::logger::log(
                 "error",
@@ -179,6 +243,7 @@ impl PrefetchSource {
             end_state: Arc::new(Mutex::new(None)),
             base_position: 0.0,
             emitted_samples: 0,
+            last_applied_seek_seq: 0,
         }
     }
 
@@ -197,18 +262,43 @@ impl PrefetchSource {
     }
 
     fn record_end(&self) {
-        let reason = if natural_end(
+        let natural = natural_end(
             self.position_estimate() as f32,
             self.total_duration.map(|duration| duration.as_secs_f32()),
-        ) {
-            EndReason::Eof
-        } else {
-            EndReason::DecodeFailed
-        };
+        );
+        if let Some(reason) = end_reason_for_empty_buffer(true, false, natural) {
+            self.set_end_reason(reason);
+        }
+    }
+
+    fn record_decode_failure(&self) {
+        if let Some(reason) = end_reason_for_empty_buffer(true, true, false) {
+            self.set_end_reason(reason);
+        }
+    }
+
+    fn set_end_reason(&self, reason: EndReason) {
         if let Ok(mut slot) = self.end_state.lock() {
             if slot.is_none() {
                 *slot = Some(reason);
             }
+        }
+    }
+
+    /// Reset local playback state after a seek is known to have been applied
+    /// by the decoder. Must not be called while holding `shared.state`'s lock
+    /// (this locks `end_state`, and the callback/decoder paths keep the two
+    /// locks independent).
+    fn apply_local_seek(&mut self, target_seconds: f64) {
+        self.chunk.clear();
+        self.chunk_pos = 0;
+        self.silence_left = 0;
+        self.seeking = true;
+        self.underrun_logged = false;
+        self.base_position = target_seconds;
+        self.emitted_samples = 0;
+        if let Ok(mut slot) = self.end_state.lock() {
+            *slot = None;
         }
     }
 }
@@ -247,42 +337,95 @@ impl PrefetchSource {
             return Some(sample);
         }
 
-        let locked = self.shared.state.try_lock();
-        let mut state = match locked {
-            Ok(state) => state,
-            // Never block the real-time output thread on the decoder thread.
-            Err(TryLockError::WouldBlock) => {
-                return Some(take_silence(silence_left, self.channels))
-            }
-            Err(TryLockError::Poisoned(_)) => return None,
-        };
-        if state.samples.is_empty() {
-            // `finished` covers EOF and a decoder thread that could not be
-            // started. Rodio folds mid-file decode errors into EOF, so the
-            // end reason is derived from the produced position vs. duration.
-            if state.finished && state.error.is_none() {
-                drop(state);
-                self.record_end();
-                return None;
-            }
-            let seeking = self.seeking;
-            drop(state);
-            if !seeking && !self.underrun_logged {
-                self.underrun_logged = true;
-                crate::logger::log("warn", "audio", "prefetch underrun: buffer empty");
-            }
-            return Some(take_silence(silence_left, self.channels));
+        enum Finish {
+            None,
+            Natural,
+            Failed,
         }
 
-        let take = state.samples.len().min(CHUNK_SAMPLES);
-        self.chunk.clear();
-        self.chunk.extend(state.samples.drain(..take));
-        self.chunk_pos = 1;
-        *silence_left = 0;
-        self.seeking = false;
-        self.underrun_logged = false;
-        self.emitted_samples = self.emitted_samples.saturating_add(1);
-        self.chunk.first().copied()
+        let mut finish = Finish::None;
+        let mut reconciled_seek = false;
+        let mut log_underrun = false;
+
+        let result: Option<i16> = {
+            let mut state = match self.shared.state.try_lock() {
+                Ok(state) => state,
+                // Never block the real-time output thread on the decoder thread.
+                Err(TryLockError::WouldBlock) => {
+                    return Some(take_silence(silence_left, self.channels))
+                }
+                Err(TryLockError::Poisoned(_)) => return None,
+            };
+
+            // A seek that completed after its caller timed out is reconciled
+            // here on the next buffer refill: adopt the seek target as the
+            // new position and reset the local chunk before consuming the new
+            // samples. `last_applied_seek_seq` prevents double-applying.
+            if let Some((seq, target)) =
+                pending_applied_seek(state.applied_seek, self.last_applied_seek_seq)
+            {
+                state.applied_seek = None;
+                self.last_applied_seek_seq = seq;
+                self.chunk.clear();
+                self.chunk_pos = 0;
+                self.silence_left = 0;
+                *silence_left = 0;
+                self.seeking = true;
+                self.underrun_logged = false;
+                self.base_position = target;
+                self.emitted_samples = 0;
+                reconciled_seek = true;
+            }
+
+            if state.samples.is_empty() {
+                if state.finished {
+                    // `finished` covers EOF, spawn failure and decoder thread
+                    // exit. Rodio folds mid-file decode errors into EOF, so
+                    // without an explicit decoder error the end reason comes
+                    // from the produced position vs. duration. Never emit
+                    // silence forever once the decoder thread is gone.
+                    if state.error.is_some() {
+                        finish = Finish::Failed;
+                    } else {
+                        finish = Finish::Natural;
+                    }
+                    None
+                } else {
+                    if !self.seeking && !self.underrun_logged {
+                        self.underrun_logged = true;
+                        log_underrun = true;
+                    }
+                    Some(take_silence(silence_left, self.channels))
+                }
+            } else {
+                let take = state.samples.len().min(CHUNK_SAMPLES);
+                self.chunk.clear();
+                self.chunk.extend(state.samples.drain(..take));
+                self.chunk_pos = 1;
+                *silence_left = 0;
+                self.seeking = false;
+                self.underrun_logged = false;
+                self.emitted_samples = self.emitted_samples.saturating_add(1);
+                self.chunk.first().copied()
+            }
+        };
+
+        // `state` is released before touching `end_state` (lock order: never
+        // hold both locks at once).
+        if reconciled_seek {
+            if let Ok(mut slot) = self.end_state.lock() {
+                *slot = None;
+            }
+        }
+        if log_underrun {
+            crate::logger::log("warn", "audio", "prefetch underrun: buffer empty");
+        }
+        match finish {
+            Finish::None => {}
+            Finish::Natural => self.record_end(),
+            Finish::Failed => self.record_decode_failure(),
+        }
+        result
     }
 }
 
@@ -304,72 +447,118 @@ impl Source for PrefetchSource {
     }
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
-        self.chunk.clear();
-        self.chunk_pos = 0;
-        self.silence_left = 0;
-        self.seeking = true;
-        if let Ok(mut slot) = self.end_state.lock() {
-            *slot = None;
-        }
-
         let mut state = match self.shared.state.lock() {
             Ok(state) => state,
             Err(_) => {
-                return Err(SeekError::NotSupported {
-                    underlying_source: "PrefetchSource",
-                })
-            }
-        };
-        state.seek_seq = state.seek_seq.wrapping_add(1);
-        let seq = state.seek_seq;
-        state.seek = Some(pos);
-        state.samples.clear();
-        state.finished = false;
-        state.error = None;
-        state.seek_result = None;
-        self.shared.wake.notify_all();
-
-        let deadline = Instant::now() + SEEK_TIMEOUT;
-        while state.seek_done_seq != seq && !state.stop {
-            let (guard, timeout) = match self.shared.wake.wait_timeout(state, SEEK_TIMEOUT) {
-                Ok(result) => result,
-                Err(_) => {
-                    return Err(SeekError::NotSupported {
-                        underlying_source: "PrefetchSource",
-                    })
-                }
-            };
-            state = guard;
-            if timeout.timed_out() && Instant::now() >= deadline {
-                crate::logger::log("warn", "audio", "prefetch seek timed out");
+                self.seeking = false;
                 return Err(SeekError::NotSupported {
                     underlying_source: "PrefetchSource",
                 });
             }
+        };
+        // A decoder thread that has exited (spawn failure, panic or shutdown)
+        // or reported an error can never service a seek. Reject without
+        // touching finished/error/buffers: clearing `error` here used to turn
+        // a dead decoder into a three-second wait followed by endless silence.
+        if state.exited || state.error.is_some() {
+            self.seeking = false;
+            return Err(SeekError::NotSupported {
+                underlying_source: "PrefetchSource",
+            });
         }
+
+        // Do not clear local/state buffers, finished/error or end_state yet.
+        // If decoder.try_seek fails the old stream stays exactly where it was
+        // (buffered samples remain continuous with the decoder cursor).
+        state.seek_seq = state.seek_seq.wrapping_add(1);
+        let seq = state.seek_seq;
+        state.seek = Some(pos);
+        state.seek_result = None;
+        self.shared.wake.notify_all();
+
+        let deadline = Instant::now() + SEEK_TIMEOUT;
+        let mut timed_out = false;
+        while state.seek_done_seq != seq && !state.stop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                timed_out = true;
+                break;
+            }
+            let (guard, timeout) = match self.shared.wake.wait_timeout(state, remaining) {
+                Ok(result) => result,
+                Err(_) => {
+                    self.seeking = false;
+                    return Err(SeekError::NotSupported {
+                        underlying_source: "PrefetchSource",
+                    });
+                }
+            };
+            state = guard;
+            if timeout.timed_out() {
+                timed_out = true;
+                break;
+            }
+        }
+        if timed_out && state.seek_done_seq != seq && !state.stop {
+            // The decoder cannot be cancelled while blocked in try_seek. Mark
+            // this sequence abandoned (it will not publish a wait result) and
+            // leave the old stream/position intact; if its seek succeeds
+            // later, the next buffer refill reconciles `applied_seek`.
+            state.abandoned_seek_seq = Some(seq);
+            drop(state);
+            self.seeking = false;
+            crate::logger::log("warn", "audio", "prefetch seek timed out");
+            return Err(SeekError::NotSupported {
+                underlying_source: "PrefetchSource",
+            });
+        }
+
         let result = state.seek_result.take();
         let stopped = state.stop;
+        let mut reset_target: Option<f64> = None;
+        if !stopped && matches!(&result, Some(Ok(()))) {
+            let applied = state.applied_seek;
+            if matches!(applied, Some((applied_seq, _)) if applied_seq == seq) {
+                state.applied_seek = None;
+            }
+            reset_target =
+                seek_reset_target(seq, self.last_applied_seek_seq, applied, pos.as_secs_f64());
+        }
+        if state.abandoned_seek_seq == Some(seq) {
+            state.abandoned_seek_seq = None;
+        }
         drop(state);
+
         if stopped {
+            self.seeking = false;
             return Err(SeekError::NotSupported {
                 underlying_source: "PrefetchSource",
             });
         }
         match result {
             Some(Ok(())) => {
-                self.base_position = pos.as_secs_f64();
-                self.emitted_samples = 0;
+                // If the callback already reconciled this seek while we were
+                // waiting, skip the reset so we do not discard fresh samples
+                // or rewind emitted_samples.
+                if let Some(target) = reset_target {
+                    self.last_applied_seek_seq = seq;
+                    self.apply_local_seek(target);
+                }
                 Ok(())
             }
             Some(Err(error)) => {
+                self.seeking = false;
                 crate::logger::log("warn", "audio", &format!("prefetch seek failed: {error}"));
                 Err(SeekError::NotSupported {
                     underlying_source: "PrefetchSource",
                 })
             }
-            None => Err(SeekError::NotSupported {
-                underlying_source: "PrefetchSource",
-            }),
+            None => {
+                self.seeking = false;
+                Err(SeekError::NotSupported {
+                    underlying_source: "PrefetchSource",
+                })
+            }
         }
     }
 }
@@ -390,6 +579,10 @@ impl Drop for FinishedGuard<'_> {
     fn drop(&mut self) {
         if let Ok(mut state) = self.0.state.lock() {
             state.finished = true;
+            state.exited = true;
+            if std::thread::panicking() && state.error.is_none() {
+                state.error = Some("解码缓冲线程异常退出".into());
+            }
         }
         self.0.wake.notify_all();
     }
@@ -449,9 +642,8 @@ fn decode_ahead(decoder: &mut Decoder<BufReader<File>>, shared: &Shared) {
                 if state.stop {
                     Action::Stop
                 } else if let Some(target) = state.seek.take() {
-                    state.samples.clear();
-                    state.finished = false;
-                    state.error = None;
+                    // Do not clear samples/finished/error yet: only a decoder
+                    // seek that actually succeeds may discard the old stream.
                     Action::Seek {
                         target,
                         seq: state.seek_seq,
@@ -474,26 +666,46 @@ fn decode_ahead(decoder: &mut Decoder<BufReader<File>>, shared: &Shared) {
                     .try_seek(target)
                     .map_err(|error| format!("{error:?}"));
                 if result.is_ok() {
-                    // Refill before releasing the audio callback so rodio's
-                    // position is not inflated by silence frames.
-                    loop {
-                        let (len, done) = shared
-                            .state
-                            .lock()
-                            .map(|state| {
-                                (
-                                    state.samples.len(),
-                                    state.finished || state.stop || state.seek.is_some(),
-                                )
-                            })
-                            .unwrap_or((0, true));
-                        // Stop at EOF too: decode_chunk returns true after a
-                        // zero-sample read, which used to spin here forever.
-                        if len >= shared.seek_prefill || done {
-                            break;
+                    // Commit the successful seek only now, under the lock:
+                    // discard the old buffered stream and record the applied
+                    // seek so a waiting or timed-out caller can realign its
+                    // position. On failure the old buffer stays valid.
+                    let committed = match shared.state.lock() {
+                        Ok(mut state) => {
+                            if state.stop {
+                                false
+                            } else {
+                                state.samples.clear();
+                                state.finished = false;
+                                state.error = None;
+                                state.applied_seek = Some((seq, target.as_secs_f64()));
+                                true
+                            }
                         }
-                        if !decode_chunk(decoder, &mut chunk, shared) {
-                            break;
+                        Err(_) => false,
+                    };
+                    if committed {
+                        // Refill before releasing the audio callback so
+                        // rodio's position is not inflated by silence frames.
+                        loop {
+                            let (len, done) = shared
+                                .state
+                                .lock()
+                                .map(|state| {
+                                    (
+                                        state.samples.len(),
+                                        state.finished || state.stop || state.seek.is_some(),
+                                    )
+                                })
+                                .unwrap_or((0, true));
+                            // Stop at EOF too: decode_chunk returns true after a
+                            // zero-sample read, which used to spin here forever.
+                            if len >= shared.seek_prefill || done {
+                                break;
+                            }
+                            if !decode_chunk(decoder, &mut chunk, shared) {
+                                break;
+                            }
                         }
                     }
                 } else {
@@ -507,8 +719,10 @@ fn decode_ahead(decoder: &mut Decoder<BufReader<File>>, shared: &Shared) {
                     );
                 }
                 if let Ok(mut state) = shared.state.lock() {
-                    state.seek_result = Some(result);
-                    state.seek_done_seq = seq;
+                    if state.abandoned_seek_seq != Some(seq) {
+                        state.seek_result = Some(result);
+                        state.seek_done_seq = seq;
+                    }
                 }
                 shared.wake.notify_all();
             }
@@ -523,7 +737,10 @@ fn decode_ahead(decoder: &mut Decoder<BufReader<File>>, shared: &Shared) {
 
 #[cfg(test)]
 mod tests {
-    use super::natural_end;
+    use super::{
+        end_reason_for_empty_buffer, natural_end, pending_applied_seek, seek_reset_target,
+        EndReason,
+    };
 
     #[test]
     fn natural_end_accepts_position_at_or_past_duration() {
@@ -544,5 +761,56 @@ mod tests {
         assert!(natural_end(10.0, None));
         assert!(natural_end(10.0, Some(0.0)));
         assert!(natural_end(10.0, Some(f32::NAN)));
+    }
+
+    #[test]
+    fn empty_buffer_end_reason_prefers_decode_failure_on_error() {
+        assert_eq!(
+            end_reason_for_empty_buffer(true, true, false),
+            Some(EndReason::DecodeFailed)
+        );
+        assert_eq!(
+            end_reason_for_empty_buffer(true, true, true),
+            Some(EndReason::DecodeFailed)
+        );
+    }
+
+    #[test]
+    fn empty_buffer_end_reason_uses_natural_end_without_error() {
+        assert_eq!(
+            end_reason_for_empty_buffer(true, false, true),
+            Some(EndReason::Eof)
+        );
+        assert_eq!(
+            end_reason_for_empty_buffer(true, false, false),
+            Some(EndReason::DecodeFailed)
+        );
+    }
+
+    #[test]
+    fn empty_buffer_does_not_finish_while_decoder_active() {
+        assert_eq!(end_reason_for_empty_buffer(false, false, true), None);
+        assert_eq!(end_reason_for_empty_buffer(false, true, false), None);
+    }
+
+    #[test]
+    fn pending_applied_seek_only_returns_newer_sequence() {
+        assert_eq!(pending_applied_seek(None, 0), None);
+        assert_eq!(pending_applied_seek(Some((1, 12.5)), 0), Some((1, 12.5)));
+        assert_eq!(pending_applied_seek(Some((1, 12.5)), 1), None);
+        assert_eq!(pending_applied_seek(Some((1, 12.5)), 2), None);
+        assert_eq!(pending_applied_seek(Some((2, 30.0)), 1), Some((2, 30.0)));
+    }
+
+    #[test]
+    fn seek_reset_target_defers_to_callback_reconciliation() {
+        // The callback already applied this sequence: do not reset again.
+        assert_eq!(seek_reset_target(1, 1, None, 10.0), None);
+        assert_eq!(seek_reset_target(1, 2, Some((1, 10.0)), 10.0), None);
+        // The caller observes the applied seek first: use the decoder target.
+        assert_eq!(seek_reset_target(2, 1, Some((2, 33.0)), 33.0), Some(33.0));
+        // Defensive fallback when no matching applied record is available.
+        assert_eq!(seek_reset_target(3, 1, None, 45.0), Some(45.0));
+        assert_eq!(seek_reset_target(4, 1, Some((2, 33.0)), 50.0), Some(50.0));
     }
 }

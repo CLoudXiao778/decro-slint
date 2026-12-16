@@ -51,13 +51,13 @@ static char   *g_cookie_fp = NULL;
 
 /* Guards the process-global jar against concurrent request threads. Any read
  * that feeds values used beyond the lock scope (ne_call_eapi's extras, for
- * example) takes a jar_snapshot() first, so pointers never dangle. First
- * caller initializes the mutex once on the startup thread (see util.h
- * NE_MUTEX_*). */
+ * example) takes a jar_snapshot() first, so pointers never dangle. The mutex
+ * is initialized race-free via ne_once_call() (see util.h). */
 static ne_mutex g_jar_lock;
-static int g_jar_lock_init = 0;
+static ne_once_t g_jar_lock_once = NE_ONCE_INIT;
+static void jar_lock_init_once(void) { NE_MUTEX_INIT(g_jar_lock); }
 static void jar_lock(void) {
-    if (!g_jar_lock_init) { NE_MUTEX_INIT(g_jar_lock); g_jar_lock_init = 1; }
+    ne_once_call(&g_jar_lock_once, jar_lock_init_once);
     NE_MUTEX_LOCK(g_jar_lock);
 }
 static void jar_unlock(void) { NE_MUTEX_UNLOCK(g_jar_lock); }
@@ -65,19 +65,43 @@ static void jar_unlock(void) { NE_MUTEX_UNLOCK(g_jar_lock); }
 /* API base override. Priority: explicit ne_set_api_base() (highest), then the
  * NE_API_BASE env fallback (test hook), then the production default. The env
  * path is a convenience for CLI/test hosts; embedded hosts (Android, GUI) that
- * cannot rely on the environment must call ne_set_api_base() up front. */
+ * cannot rely on the environment must call ne_set_api_base() up front.
+ *
+ * g_api_base holds the already-normalized override (trailing '/' stripped at
+ * set time) and is guarded by g_api_base_lock. api_base() copies the active
+ * value into a thread-local buffer before returning, so concurrent readers
+ * and ne_set_api_base() callers neither race nor return a dangling pointer. */
 static char *g_api_base = NULL;
+static ne_mutex g_api_base_lock;
+static ne_once_t g_api_base_lock_once = NE_ONCE_INIT;
+static NE_THREAD_LOCAL char g_api_base_buf[512];
+
+static void api_base_lock_init_once(void) { NE_MUTEX_INIT(g_api_base_lock); }
+static void api_base_lock(void) {
+    ne_once_call(&g_api_base_lock_once, api_base_lock_init_once);
+    NE_MUTEX_LOCK(g_api_base_lock);
+}
+static void api_base_unlock(void) { NE_MUTEX_UNLOCK(g_api_base_lock); }
+
+static void api_base_strip_trailing_slashes(char *s) {
+    size_t l = strlen(s);
+    while (l > 0 && s[l - 1] == '/') s[--l] = '\0';
+}
 
 static const char *api_base(void) {
-    const char *b = g_api_base;
-    if (!b || !*b) b = getenv("NE_API_BASE");
+    api_base_lock();
+    int has_base = g_api_base && *g_api_base;
+    if (has_base) {
+        snprintf(g_api_base_buf, sizeof g_api_base_buf, "%s", g_api_base);
+    }
+    api_base_unlock();
+    if (has_base) return g_api_base_buf;
+
+    const char *b = getenv("NE_API_BASE");
     if (b && *b) {
-        static char base[512];
-        snprintf(base, sizeof base, "%s", b);
-        /* strip trailing slash */
-        size_t l = strlen(base);
-        while (l > 0 && base[l - 1] == '/') base[--l] = '\0';
-        return base;
+        snprintf(g_api_base_buf, sizeof g_api_base_buf, "%s", b);
+        api_base_strip_trailing_slashes(g_api_base_buf);
+        return g_api_base_buf;
     }
     return "https://music.163.com";
 }
@@ -85,8 +109,18 @@ static const char *api_base(void) {
 const char *ne_api_base(void) { return api_base(); }
 
 void ne_set_api_base(const char *base) {
-    free(g_api_base);
-    g_api_base = (base && *base) ? ne_xstrdup(base) : NULL;
+    char *copy = NULL;
+    if (base && *base) {
+        char buf[512];
+        snprintf(buf, sizeof buf, "%s", base);
+        api_base_strip_trailing_slashes(buf);
+        if (buf[0]) copy = ne_xstrdup(buf);
+    }
+    api_base_lock();
+    char *old = g_api_base;
+    g_api_base = copy;
+    api_base_unlock();
+    free(old);
 }
 
 void ne_set_cookie_file(const char *path) {
@@ -184,6 +218,20 @@ static char *jar_cookie_header_alloc(void) {
 /* Thread-safe export used by embedded hosts. Unlike ne_global_jar(), the
  * returned header is a private copy produced under the jar lock. */
 char *ne_global_cookie_header(void) { return jar_cookie_header_alloc(); }
+
+/* Thread-safe copy of one global-jar cookie value (malloc'd, caller frees) or
+ * NULL when absent. Multi-threaded callers must use this instead of
+ * ne_jar_get(ne_global_jar(), ...), whose pointer can be freed by a concurrent
+ * ne_jar_reload()/set_cookies/clear_cookies. */
+char *ne_global_jar_get_copy(const char *name) {
+    if (!name || !*name) return NULL;
+    jar_lock();
+    if (!g_jar) init_jar_locked();
+    const char *v = ne_jar_get(g_jar, name);
+    char *copy = v ? ne_xstrdup(v) : NULL;
+    jar_unlock();
+    return copy;
+}
 
 /* Merge Set-Cookie lines delivered by the transport directly from the
  * response object — no thread-local back-channel (see the thread contract
@@ -340,11 +388,18 @@ static ne_resp *finish_post_retry(const char *url, const char *form,
     }
 }
 
-/* CallWeapi 系两条入口共用的「编码失败」回执（request.go 侧是 (520, ...)）。 */
-static ne_resp *callweapi_encode_failed(void) {
+/* Unified local encode/encrypt failure response (request.go side returns
+ * (520, ...)). Zero-initialized so every field has a defined value — in
+ * particular http_status=0 rather than uninitialized heap garbage, which the
+ * Rust reader interprets as a transport-level error. */
+static ne_resp *encode_failed_resp(void) {
     ne_resp *r = ne_xmalloc(sizeof(ne_resp));
-    r->code = 520; r->body = ne_xstrdup("encode failed");
-    r->body_len = strlen(r->body); r->err = 1;
+    memset(r, 0, sizeof *r);
+    r->code = 520;
+    r->http_status = 0;
+    r->body = ne_xstrdup("encode failed");
+    r->body_len = strlen(r->body);
+    r->err = 1;
     return r;
 }
 
@@ -375,7 +430,7 @@ static void callweapi_validate_body(ne_resp *r) {
 
 ne_resp *ne_call_weapi(const char *api, const jmap *data) {
     ne_weapi_result enc;
-    if (ne_weapi(data, &enc) != 0) return callweapi_encode_failed();
+    if (ne_weapi(data, &enc) != 0) return encode_failed_resp();
     const char *kv[4] = { "params", enc.params, "encSecKey", enc.enc_sec_key };
     char *form = ne_http_form_encode(kv, 2);
     char *cookies = jar_cookie_header_alloc();
@@ -530,7 +585,7 @@ static ne_resp *post_common(const char *orig_url, const char *post_url,
 ne_resp *ne_call_weapi_cookies(const char *api, const jmap *data,
                                const char *const *extra_cookies) {
     ne_weapi_result enc;
-    if (ne_weapi(data, &enc) != 0) return callweapi_encode_failed();
+    if (ne_weapi(data, &enc) != 0) return encode_failed_resp();
     const char *kv[4] = { "params", enc.params, "encSecKey", enc.enc_sec_key };
     char *form = ne_http_form_encode(kv, 2);
     /* orig_url 只被 post_common 用来判「要不要补 NMTID」（含 "login" 的 url），
@@ -560,12 +615,7 @@ static ne_resp *weapi_request(const char *url, jmap *data,
     jmap_put(data, "csrf_token", csrf);
 
     ne_weapi_result enc;
-    if (ne_weapi(data, &enc) != 0) {
-        ne_resp *r = ne_xmalloc(sizeof(ne_resp));
-        r->code = 520; r->body = ne_xstrdup("encode failed");
-        r->body_len = strlen(r->body); r->err = 1;
-        return r;
-    }
+    if (ne_weapi(data, &enc) != 0) return encode_failed_resp();
     const char *kv[4] = { "params", enc.params, "encSecKey", enc.enc_sec_key };
     char *form = ne_http_form_encode(kv, 2);
     char *final_url = rewrite ? ne_rewrite_api_segment(url, "/weapi/")
@@ -623,12 +673,7 @@ ne_resp *ne_create_weapi_clean(const char *url, jmap *data) {
     jmap_put(data, "csrf_token", csrf);
 
     ne_weapi_result enc;
-    if (ne_weapi(data, &enc) != 0) {
-        ne_resp *r = ne_xmalloc(sizeof(ne_resp));
-        r->code = 520; r->body = ne_xstrdup("encode failed");
-        r->body_len = strlen(r->body); r->err = 1;
-        return r;
-    }
+    if (ne_weapi(data, &enc) != 0) return encode_failed_resp();
     const char *kv[4] = { "params", enc.params, "encSecKey", enc.enc_sec_key };
     char *form = ne_http_form_encode(kv, 2);
     char *final_url = ne_rewrite_api_segment(url, "/weapi/");
@@ -656,12 +701,7 @@ ne_resp *ne_call_linuxapi(const char *url, jmap *data,
     char *eparams = ne_linuxapi(outer);
     jmap_free(outer);
     free(api_url);
-    if (!eparams) {
-        ne_resp *r = ne_xmalloc(sizeof(ne_resp));
-        r->code = 520; r->body = ne_xstrdup("encode failed");
-        r->body_len = strlen(r->body); r->err = 1;
-        return r;
-    }
+    if (!eparams) return encode_failed_resp();
 
     char fwd[640];
     snprintf(fwd, sizeof fwd, "%s/api/linux/forward", api_base());
@@ -732,10 +772,7 @@ ne_resp *ne_call_eapi(const char *url, const char *eapi_path, jmap *data) {
     if (!params) {
         ne_jar_free(snap);
         free(device_id);
-        ne_resp *r = ne_xmalloc(sizeof(ne_resp));
-        r->code = 520; r->body = ne_xstrdup("encode failed");
-        r->body_len = strlen(r->body); r->err = 1;
-        return r;
+        return encode_failed_resp();
     }
 
     const char *kv[2] = { "params", params };

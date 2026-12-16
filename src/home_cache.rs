@@ -1,8 +1,11 @@
-//! One-day cache for the home page.
+//! Cache snapshot for the home page.
 //!
 //! NetEase's daily recommendations do not change within a day, so fetching
 //! them on every visit only adds latency and can make overlapping responses
-//! overwrite each other. The cache is keyed by local date and account id.
+//! overwrite each other. Fresh data is still fetched on every launch; the
+//! cache records the local recommendation date and account id, and a snapshot
+//! from an earlier day for the same account is kept as the first-frame/offline
+//! fallback (fresh data replaces it once the network answers).
 //! Recent plays are intentionally not cached; they are merged from the local
 //! play history on every home render.
 
@@ -42,8 +45,11 @@ impl CachedHome {
         }
     }
 
+    /// Version and account only: a snapshot from an earlier day (for example
+    /// across the 06:00 recommendation rollover) is still a valid fallback
+    /// when the network fails, and a successful refresh replaces it.
     pub fn matches(&self, account_id: &str) -> bool {
-        self.version == CACHE_VERSION && self.date == today_key() && self.account_id == account_id
+        self.version == CACHE_VERSION && self.account_id == account_id
     }
 
     pub fn to_home_feed(&self) -> HomeFeed {
@@ -76,10 +82,11 @@ pub fn save(cache: &CachedHome) {
     if let Ok(text) = serde_json::to_string(cache) {
         let path = cache_path();
         let temporary = path.with_extension(format!("json.tmp.{}", rand::random::<u64>()));
-        if fs::write(&temporary, &text).is_ok() {
-            if fs::rename(&temporary, &path).is_err() {
-                let _ = fs::remove_file(&temporary);
-            }
+        if let Err(error) = fs::write(&temporary, &text) {
+            let _ = fs::remove_file(&temporary);
+            crate::logger::log("warn", "home", &format!("write home cache failed: {error}"));
+        } else if fs::rename(&temporary, &path).is_err() {
+            let _ = fs::remove_file(&temporary);
         }
     }
 }
@@ -172,7 +179,7 @@ fn days_in_month(year: i32, month: u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_cacheable, merge_home};
+    use super::{is_cacheable, merge_home, CachedHome};
     use crate::netease::{HomeFeed, PlaylistDto, TrackDto};
 
     fn track(id: &str) -> TrackDto {
@@ -225,6 +232,20 @@ mod tests {
             &home(vec![track("n1")], vec![track("d1")]),
             true
         ));
+    }
+
+    #[test]
+    fn stale_day_cache_still_matches_same_account() {
+        let mut cached =
+            CachedHome::from_home("account-1", &home(vec![track("n1")], vec![track("d1")]));
+        cached.date = "2000-01-01".to_string();
+        assert!(cached.matches("account-1"));
+        assert!(!cached.matches("account-2"));
+        assert!(!cached.matches(""));
+
+        let mut old_version = cached.clone();
+        old_version.version = 0;
+        assert!(!old_version.matches("account-1"));
     }
 
     #[test]

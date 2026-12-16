@@ -125,6 +125,17 @@ fn take_pending_report(player: &mut Player, token: u64) -> Option<PlayReport> {
     Some(pending)
 }
 
+/// A retried play report is only valid for the same, non-expired session.
+fn report_target_matches(
+    expected_epoch: u64,
+    current_epoch: u64,
+    expected_account: Option<&str>,
+    current_account: Option<&str>,
+    expired: bool,
+) -> bool {
+    expected_epoch == current_epoch && expected_account == current_account && !expired
+}
+
 #[derive(Default)]
 struct Player {
     queue: Vec<netease::TrackDto>,
@@ -149,13 +160,17 @@ struct DetailEntry {
     scroll: f32,
 }
 
-/// Page that opened the search page, plus enough detail identity to restore a
-/// detail page when search was entered from it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Page that opened the search page, plus enough detail identity and state to
+/// restore a detail page when search was entered from it.
+#[derive(Clone, Debug, Default, PartialEq)]
 struct SearchOrigin {
     page: String,
     detail_kind: String,
     detail_id: String,
+    /// Where the restored detail page should go back to.
+    detail_origin: String,
+    /// Scroll position of the restored detail page.
+    detail_scroll: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,7 +200,13 @@ enum SearchBackAction {
     Home,
 }
 
-fn search_origin_from_page(page: &str, detail_kind: &str, detail_id: &str) -> Option<SearchOrigin> {
+fn search_origin_from_page(
+    page: &str,
+    detail_kind: &str,
+    detail_id: &str,
+    detail_origin: &str,
+    detail_scroll: f32,
+) -> Option<SearchOrigin> {
     if page.is_empty() || page == "search" {
         None
     } else {
@@ -193,7 +214,41 @@ fn search_origin_from_page(page: &str, detail_kind: &str, detail_id: &str) -> Op
             page: page.to_string(),
             detail_kind: detail_kind.to_string(),
             detail_id: detail_id.to_string(),
+            detail_origin: detail_origin.to_string(),
+            detail_scroll,
         })
+    }
+}
+
+fn push_search_origin(stack: &mut Vec<SearchOrigin>, origin: Option<SearchOrigin>) {
+    match origin {
+        Some(origin) => stack.push(origin),
+        None => stack.clear(),
+    }
+}
+
+fn take_search_origin(stack: &mut Vec<SearchOrigin>) -> Option<SearchOrigin> {
+    stack.pop()
+}
+
+fn clear_search_origin(stack: &mut Vec<SearchOrigin>) {
+    stack.clear();
+}
+
+fn search_origin_detail_entry(origin: &SearchOrigin) -> Option<DetailEntry> {
+    if origin.page == "detail"
+        && !origin.detail_kind.is_empty()
+        && !origin.detail_id.is_empty()
+        && origin.detail_kind != "daily"
+    {
+        Some(DetailEntry {
+            kind: origin.detail_kind.clone(),
+            id: origin.detail_id.clone(),
+            origin: origin.detail_origin.clone(),
+            scroll: origin.detail_scroll,
+        })
+    } else {
+        None
     }
 }
 
@@ -278,6 +333,12 @@ enum AudioCmd {
         token: u64,
         autoplay: bool,
     },
+    /// Replay the already downloaded current track from the beginning without
+    /// deleting or re-fetching its cache file (single-track repeat).
+    Replay {
+        token: u64,
+        autoplay: bool,
+    },
     PlayPause,
     Volume(f32),
     Seek {
@@ -299,6 +360,8 @@ struct AudioHandle {
 /// broken CDN response cannot fill the disk.
 const MAX_AUDIO_BYTES: u64 = 256 * 1024 * 1024;
 const AUDIO_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+/// Startup retry interval when no audio output device is available yet.
+const OUTPUT_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 #[allow(dead_code)]
 enum AudioOutput {
@@ -612,13 +675,42 @@ fn spawn_audio() -> AudioHandle {
                 state.playing = false;
             }
         };
-        let (sink, output) = match open_output_with_fallback() {
-            Ok(output) => output,
-            Err(message) => {
-                fail(&message);
-                return;
+        let mut retry_error: Option<String> = None;
+        let (sink, output) = loop {
+            match open_output_with_fallback() {
+                Ok(output) => break output,
+                Err(message) => {
+                    fail(&message);
+                    if retry_error.as_deref() != Some(message.as_str()) {
+                        crate::logger::log(
+                            "warn",
+                            "audio",
+                            &format!("音频输出不可用，5 秒后重试: {message}"),
+                        );
+                        retry_error = Some(message);
+                    }
+                    std::thread::sleep(OUTPUT_RETRY_INTERVAL);
+                }
             }
         };
+        if retry_error.is_some() {
+            crate::logger::log("info", "audio", "音频输出已恢复");
+        }
+        // Clear the permanent output-error snapshot once a device opens so the
+        // queued commands (and the status timer) can proceed normally.
+        if let Ok(mut state) = snap.lock() {
+            if state.token == u64::MAX {
+                state.position = 0.0;
+                state.duration = 0.0;
+                state.playing = false;
+                state.loaded = false;
+                state.ended = false;
+                state.error = None;
+                state.seek_error = None;
+                state.end_reason = None;
+                state.token = 0;
+            }
+        }
         // Only the Windows device watcher replaces the output at runtime.
         #[cfg(windows)]
         let (mut sink, mut output) = (sink, output);
@@ -724,6 +816,74 @@ fn spawn_audio() -> AudioHandle {
                             }
                             current_token = token;
                             pending_delete.push(path);
+                        }
+                    }
+                }
+                Ok(AudioCmd::Replay { token, autoplay }) => {
+                    if token < last_token {
+                        continue;
+                    }
+                    last_token = token;
+                    sink.stop();
+                    loaded = false;
+                    decoded_duration = None;
+                    current_end_state = None;
+                    pending_seek = None;
+                    probe = None;
+                    if let Some(path) = current_path.clone() {
+                        match load_into_sink(&sink, &path, 0.0, false) {
+                            Ok(source) => {
+                                if autoplay {
+                                    sink.play();
+                                } else {
+                                    sink.pause();
+                                }
+                                loaded = true;
+                                current_token = token;
+                                decoded_duration = source.duration;
+                                current_end_state = Some(source.end_state);
+                                if let Ok(mut state) = snap.lock() {
+                                    state.position = source.position;
+                                    state.duration = source.duration.unwrap_or(0.0);
+                                    state.loaded = true;
+                                    state.playing = autoplay;
+                                    state.ended = false;
+                                    state.error = None;
+                                    state.seek_error = None;
+                                    state.end_reason = None;
+                                    state.token = token;
+                                }
+                            }
+                            Err(error) => {
+                                current_token = token;
+                                if let Some(old) = current_path.take() {
+                                    pending_delete.push(old);
+                                }
+                                if let Ok(mut state) = snap.lock() {
+                                    state.position = 0.0;
+                                    state.duration = 0.0;
+                                    state.error = Some(error);
+                                    state.ended = false;
+                                    state.playing = false;
+                                    state.loaded = false;
+                                    state.seek_error = None;
+                                    state.end_reason = None;
+                                    state.token = token;
+                                }
+                            }
+                        }
+                    } else {
+                        current_token = token;
+                        if let Ok(mut state) = snap.lock() {
+                            state.position = 0.0;
+                            state.duration = 0.0;
+                            state.error = Some("无法重播：音频缓存不存在".to_string());
+                            state.ended = false;
+                            state.playing = false;
+                            state.loaded = false;
+                            state.seek_error = None;
+                            state.end_reason = None;
+                            state.token = token;
                         }
                     }
                 }
@@ -1220,6 +1380,7 @@ async fn load_playlist_covers(
     target: PlaylistTarget,
     playlists: Vec<netease::PlaylistDto>,
     limit: usize,
+    guard: CoverGuard,
 ) {
     let semaphore = Arc::new(Semaphore::new(8));
     let mut tasks = JoinSet::new();
@@ -1247,6 +1408,9 @@ async fn load_playlist_covers(
         let Ok(Some((index, playlist_id, path))) = joined else {
             continue;
         };
+        if !guard.valid(state.as_ref()) {
+            return;
+        }
         let decode_path = path.clone();
         let image = tokio::task::spawn_blocking(move || cover_buffer(&decode_path))
             .await
@@ -1256,16 +1420,17 @@ async fn load_playlist_covers(
             cover_cache::forget_path(&path);
             continue;
         };
+        if !guard.valid(state.as_ref()) {
+            return;
+        }
+        let ui_state = state.clone();
         update_ui(&ui, move |ui| {
-            let model = playlist_model_for(ui, target);
-            let Some(mut item) = model.row_data(index) else {
-                return;
-            };
-            if item.id.as_str() != playlist_id.as_str() {
+            if !guard.valid(ui_state.as_ref()) {
                 return;
             }
-            item.cover = Image::from_rgba8(image);
-            model.set_row_data(index, item);
+            let model = playlist_model_for(ui, target);
+            let cover = Image::from_rgba8(image);
+            set_playlist_cover_by_id(&model, index, &playlist_id, cover);
         });
     }
 }
@@ -1404,12 +1569,69 @@ fn track_model_for(ui: &AppWindow, target: TrackTarget) -> ModelRc<TrackItem> {
     }
 }
 
+fn set_playlist_cover_by_id(
+    model: &ModelRc<PlaylistItem>,
+    preferred_index: usize,
+    id: &str,
+    cover: Image,
+) {
+    if model
+        .row_data(preferred_index)
+        .is_some_and(|item| item.id.as_str() == id)
+    {
+        if let Some(mut item) = model.row_data(preferred_index) {
+            item.cover = cover;
+            model.set_row_data(preferred_index, item);
+        }
+        return;
+    }
+    for index in 0..model.row_count() {
+        let Some(mut item) = model.row_data(index) else {
+            continue;
+        };
+        if item.id.as_str() == id {
+            item.cover = cover;
+            model.set_row_data(index, item);
+            return;
+        }
+    }
+}
+
+fn set_track_cover_by_id(
+    model: &ModelRc<TrackItem>,
+    preferred_index: usize,
+    id: &str,
+    cover: Image,
+) {
+    if model
+        .row_data(preferred_index)
+        .is_some_and(|item| item.id.as_str() == id)
+    {
+        if let Some(mut item) = model.row_data(preferred_index) {
+            item.cover = cover;
+            model.set_row_data(preferred_index, item);
+        }
+        return;
+    }
+    for index in 0..model.row_count() {
+        let Some(mut item) = model.row_data(index) else {
+            continue;
+        };
+        if item.id.as_str() == id {
+            item.cover = cover;
+            model.set_row_data(index, item);
+            return;
+        }
+    }
+}
+
 async fn load_track_covers(
     state: Arc<AppState>,
     ui: Weak<AppWindow>,
     target: TrackTarget,
     tracks: Vec<netease::TrackDto>,
     limit: usize,
+    guard: CoverGuard,
 ) {
     let semaphore = Arc::new(Semaphore::new(8));
     let mut tasks = JoinSet::new();
@@ -1437,6 +1659,9 @@ async fn load_track_covers(
         let Ok(Some((index, track_id, path))) = joined else {
             continue;
         };
+        if !guard.valid(state.as_ref()) {
+            return;
+        }
         let decode_path = path.clone();
         let image = tokio::task::spawn_blocking(move || cover_buffer(&decode_path))
             .await
@@ -1446,16 +1671,17 @@ async fn load_track_covers(
             cover_cache::forget_path(&path);
             continue;
         };
+        if !guard.valid(state.as_ref()) {
+            return;
+        }
+        let ui_state = state.clone();
         update_ui(&ui, move |ui| {
-            let model = track_model_for(ui, target);
-            let Some(mut item) = model.row_data(index) else {
-                return;
-            };
-            if item.id.as_str() != track_id.as_str() {
+            if !guard.valid(ui_state.as_ref()) {
                 return;
             }
-            item.cover = Image::from_rgba8(image);
-            model.set_row_data(index, item);
+            let model = track_model_for(ui, target);
+            let cover = Image::from_rgba8(image);
+            set_track_cover_by_id(&model, index, &track_id, cover);
         });
     }
 }
@@ -1540,6 +1766,17 @@ fn blurred_backdrop_buffer(path: &std::path::Path) -> Option<SharedPixelBuffer<R
     let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(width, height);
     buffer.make_mut_bytes().copy_from_slice(rgba.as_raw());
     Some(buffer)
+}
+
+/// Drop the current and previous artwork together so a track without a cover
+/// shows the placeholder instead of the previous track's image.
+fn reset_current_art(ui: &AppWindow) {
+    ui.set_current_cover_image(Image::default());
+    ui.set_previous_cover_image(Image::default());
+    ui.set_current_backdrop(Image::default());
+    ui.set_previous_backdrop(Image::default());
+    ui.set_cover_fade(1.0);
+    ui.set_backdrop_fade(1.0);
 }
 
 /// Install new cover/backdrop images with a short cross-fade. The old image
@@ -1640,6 +1877,39 @@ fn set_catalog_owner(slot: &'static OnceLock<Arc<Mutex<String>>>, account_id: &s
         *owner = account_id.to_string();
     }
 }
+
+fn home_generation_valid(state: &AppState, epoch: u64, generation: u64) -> bool {
+    state.session_epoch() == epoch
+        && HOME_GENERATION.load(Ordering::Relaxed) == generation
+        && !auth::session_expired()
+}
+
+fn library_generation_valid(state: &AppState, epoch: u64, generation: u64) -> bool {
+    state.session_epoch() == epoch
+        && LIBRARY_GENERATION.load(Ordering::Relaxed) == generation
+        && !auth::session_expired()
+}
+
+/// Background cover work must not write into a page populated by another
+/// session or another refresh generation.
+#[derive(Clone, Copy)]
+enum CoverGuard {
+    Epoch(u64),
+    Home { epoch: u64, generation: u64 },
+    Library { epoch: u64, generation: u64 },
+}
+
+impl CoverGuard {
+    fn valid(self, state: &AppState) -> bool {
+        match self {
+            Self::Epoch(epoch) => state.session_epoch() == epoch && !auth::session_expired(),
+            Self::Home { epoch, generation } => home_generation_valid(state, epoch, generation),
+            Self::Library { epoch, generation } => {
+                library_generation_valid(state, epoch, generation)
+            }
+        }
+    }
+}
 static WINDOW_RESTORED: AtomicBool = AtomicBool::new(false);
 static WINDOW_MINIMIZED: AtomicBool = AtomicBool::new(false);
 static WINDOW_BACKGROUNDED: AtomicBool = AtomicBool::new(false);
@@ -1649,6 +1919,9 @@ static MEDIA_PLAYING: AtomicBool = AtomicBool::new(false);
 /// True while the currently resolved track was served as a 30s trial. The
 /// player must not silently auto-advance at the trial boundary.
 static CURRENT_TRIAL: AtomicBool = AtomicBool::new(false);
+/// Serializes playback persistence with logout clearing the queue and removing
+/// `last-playback.json`. Lock order: `PLAYBACK_SAVE_LOCK` -> `player.lock()`.
+static PLAYBACK_SAVE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Last quality request/result, persisted with the saved player so a restart
 /// can show the level that was actually granted instead of the settings tier.
@@ -1679,6 +1952,12 @@ fn cached_detail(kind: &str, id: &str) -> Option<DetailHeaderEntry> {
         .and_then(|cache| cache.get(&(kind.to_string(), id.to_string())).cloned())
 }
 
+fn sync_catalog_detail(catalog: &Arc<Mutex<Catalog>>, tracks: &[netease::TrackDto]) {
+    if let Ok(mut catalog) = catalog.lock() {
+        catalog.detail = tracks.to_vec();
+    }
+}
+
 fn cache_detail(entry: &DetailHeaderEntry) {
     if let Ok(mut cache) = detail_cache().lock() {
         cache.insert((entry.kind.clone(), entry.id.clone()), entry.clone());
@@ -1699,8 +1978,41 @@ fn clear_detail_cache() {
     }
 }
 
+/// Returns whether the page already displays this exact detail entry and the
+/// scroll position that should remain on screen. Refresh/retry responses for
+/// the same detail must not reset a scroll position the user has moved.
+fn detail_header_presentation(
+    page: &str,
+    current_kind: &str,
+    current_id: &str,
+    entry_kind: &str,
+    entry_id: &str,
+    current_scroll: f32,
+    requested_scroll: f32,
+) -> (bool, f32) {
+    let same_detail = page == "detail" && current_kind == entry_kind && current_id == entry_id;
+    let scroll = if same_detail {
+        current_scroll
+    } else {
+        requested_scroll
+    };
+    (same_detail, scroll)
+}
+
 fn apply_detail_header(ui: &AppWindow, entry: &DetailHeaderEntry, scroll: f32) {
-    if ui.get_page().as_str() != "detail" {
+    let page = ui.get_page();
+    let current_kind = ui.get_detail_kind();
+    let current_id = ui.get_detail_id();
+    let (same_detail, applied_scroll) = detail_header_presentation(
+        page.as_str(),
+        current_kind.as_str(),
+        current_id.as_str(),
+        entry.kind.as_str(),
+        entry.id.as_str(),
+        ui.get_detail_scroll_y(),
+        scroll,
+    );
+    if page.as_str() != "detail" {
         switch_page(ui, "detail");
     }
     ui.set_detail_kind(entry.kind.clone().into());
@@ -1710,7 +2022,9 @@ fn apply_detail_header(ui: &AppWindow, entry: &DetailHeaderEntry, scroll: f32) {
     ui.set_detail_description(entry.description.clone().into());
     ui.set_detail_first_id(entry.first_id.clone().into());
     ui.set_detail_cover_tint(color_for(&entry.id));
-    ui.set_detail_backdrop(Image::default());
+    if !same_detail {
+        ui.set_detail_backdrop(Image::default());
+    }
     ui.set_detail_subscribed(entry.subscribed);
     ui.set_detail_tracks(ModelRc::from(Rc::new(VecModel::from(track_items_for_ui(
         &entry.tracks,
@@ -1718,7 +2032,26 @@ fn apply_detail_header(ui: &AppWindow, entry: &DetailHeaderEntry, scroll: f32) {
     let albums = album_items_for_ui(&entry.albums);
     ui.set_detail_albums(ModelRc::from(Rc::new(VecModel::from(albums))));
     ui.set_detail_load_failed(false);
-    ui.set_detail_scroll_y(scroll);
+    ui.set_detail_scroll_y(applied_scroll);
+}
+
+fn sync_search_origin_for_page(
+    ui: &AppWindow,
+    search_origin: &Arc<Mutex<Vec<SearchOrigin>>>,
+    target_page: &str,
+) {
+    if target_page == "search" {
+        let has_origin = search_origin
+            .lock()
+            .map(|stack| !stack.is_empty())
+            .unwrap_or(false);
+        ui.set_search_has_origin(has_origin);
+    } else {
+        if let Ok(mut stack) = search_origin.lock() {
+            clear_search_origin(&mut stack);
+        }
+        ui.set_search_has_origin(false);
+    }
 }
 
 fn capture_detail_entry(ui: &AppWindow) -> Option<DetailEntry> {
@@ -1736,6 +2069,42 @@ fn capture_detail_entry(ui: &AppWindow) -> Option<DetailEntry> {
         origin: ui.get_detail_origin().to_string(),
         scroll: ui.get_detail_scroll_y(),
     })
+}
+
+/// Refreshing/retrying the detail page that is already on screen must not
+/// push a duplicate entry onto the back stack.
+fn detail_entry_for_history(
+    current: Option<DetailEntry>,
+    target_kind: &str,
+    target_id: &str,
+) -> Option<DetailEntry> {
+    current.filter(|entry| entry.kind != target_kind || entry.id != target_id)
+}
+
+/// A detail response may only touch the UI when it is still the latest request
+/// and the page still shows either the requested detail, the detail that was
+/// on screen when this open started, or the non-detail page that started it.
+fn detail_response_allowed(
+    current_generation: u64,
+    request: u64,
+    page: &str,
+    detail_kind: &str,
+    detail_id: &str,
+    target_kind: &str,
+    target_id: &str,
+    previous: Option<&DetailEntry>,
+    initial_page: &str,
+) -> bool {
+    if current_generation != request {
+        return false;
+    }
+    if page != "detail" {
+        return page == initial_page;
+    }
+    if detail_kind == target_kind && detail_id == target_id {
+        return true;
+    }
+    previous.is_some_and(|entry| entry.kind == detail_kind && entry.id == detail_id)
 }
 
 fn take_back_target(
@@ -2026,6 +2395,31 @@ fn qr_poll_should_continue(code: i32) -> bool {
     matches!(code, 801 | 802 | 803)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QrPollDecision {
+    /// The backend has already committed a login: apply it even if a newer
+    /// refresh superseded this polling loop.
+    ApplyLogin,
+    /// Ignore the stale result without touching QR status.
+    Ignore,
+    /// Generation still matches; show the backend message and keep polling.
+    UpdateContinue,
+    /// Generation still matches; show the message and stop polling.
+    UpdateStop,
+}
+
+fn qr_poll_decision(has_account: bool, generation_matches: bool, code: i32) -> QrPollDecision {
+    if has_account {
+        QrPollDecision::ApplyLogin
+    } else if !generation_matches {
+        QrPollDecision::Ignore
+    } else if qr_poll_should_continue(code) {
+        QrPollDecision::UpdateContinue
+    } else {
+        QrPollDecision::UpdateStop
+    }
+}
+
 fn qr_retry_delay(attempt: u32) -> Duration {
     Duration::from_secs(attempt.clamp(1, 3) as u64)
 }
@@ -2250,6 +2644,22 @@ fn ordered_library_playlists(items: &[netease::PlaylistDto]) -> Vec<netease::Pla
     list
 }
 
+fn empty_library_liked_item() -> PlaylistItem {
+    PlaylistItem {
+        id: "".into(),
+        title: "".into(),
+        meta: "".into(),
+        cover: Image::default(),
+        tint: Color::from_rgb_u8(0, 0, 0),
+        pinned: false,
+    }
+}
+
+fn clear_library_liked(ui: &AppWindow) {
+    ui.set_library_liked(empty_library_liked_item());
+    ui.set_library_liked_ready(false);
+}
+
 fn library_liked_item_with_covers(
     header: &netease::PlaylistDto,
     covers: &CoverImages,
@@ -2282,38 +2692,89 @@ fn playlist_common_count(items: &[netease::PlaylistDto]) -> i32 {
     pinned.max(8) as i32
 }
 
-fn library_visible_playlists(
-    ordered: &[netease::PlaylistDto],
+#[derive(Debug, Clone)]
+struct LibraryViewModel {
+    search_active: bool,
+    playlists: Vec<netease::PlaylistDto>,
+    tracks: Vec<netease::TrackDto>,
+    common_count: i32,
+    total: i32,
+    search_empty: bool,
+}
+
+/// Single source of truth for what the library page shows. Local search
+/// filters the same raw lists; without a query the pinned/usage ordering and
+/// the collapsed row limit apply. Background refreshes and pin/expand/search
+/// callbacks all go through this logic so none of them drops the active search.
+fn build_library_view(
+    raw_playlists: &[netease::PlaylistDto],
+    raw_recent: &[netease::TrackDto],
+    query: &str,
     expanded: bool,
-) -> Vec<PlaylistItem> {
-    if expanded {
-        return library_playlist_items(ordered);
+) -> LibraryViewModel {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        let ordered = ordered_library_playlists(raw_playlists);
+        let common_count = playlist_common_count(&ordered);
+        let total = ordered.len() as i32;
+        let visible = if expanded {
+            ordered.len()
+        } else {
+            ordered.len().min(common_count.max(0) as usize)
+        };
+        LibraryViewModel {
+            search_active: false,
+            playlists: ordered[..visible].to_vec(),
+            tracks: raw_recent.to_vec(),
+            common_count,
+            total,
+            search_empty: false,
+        }
+    } else {
+        let playlists = filter_library_playlists(raw_playlists, trimmed);
+        let tracks = filter_library_tracks(raw_recent, trimmed);
+        let count = playlists.len() as i32;
+        LibraryViewModel {
+            search_active: true,
+            search_empty: playlists.is_empty() && tracks.is_empty(),
+            total: count,
+            common_count: count,
+            playlists,
+            tracks,
+        }
     }
-    let common = playlist_common_count(ordered).max(0) as usize;
-    library_playlist_items(&ordered[..ordered.len().min(common)])
 }
 
-fn library_playlist_items(items: &[netease::PlaylistDto]) -> Vec<PlaylistItem> {
-    let state = playlist_state()
-        .lock()
-        .map(|state| state.clone())
-        .unwrap_or_default();
-    items
-        .iter()
-        .map(|playlist| PlaylistItem {
-            id: playlist.id.clone().into(),
-            title: playlist.name.clone().into(),
-            meta: format!("{} · {} 首", playlist.creator, playlist.track_count).into(),
-            cover: Image::default(),
-            tint: color_for(&playlist.id),
-            pinned: playlist_is_pinned(&state, &playlist.id),
-        })
-        .collect()
+fn current_library_playlist_covers(ui: &AppWindow) -> HashMap<String, Image> {
+    let model = ui.get_library_playlists();
+    let mut covers = HashMap::new();
+    for index in 0..model.row_count() {
+        if let Some(item) = model.row_data(index) {
+            if !item.id.as_str().is_empty() {
+                covers.insert(item.id.to_string(), item.cover.clone());
+            }
+        }
+    }
+    covers
 }
 
-fn library_playlist_items_with_covers(
+fn current_library_track_covers(ui: &AppWindow) -> HashMap<String, Image> {
+    let model = ui.get_library_tracks();
+    let mut covers = HashMap::new();
+    for index in 0..model.row_count() {
+        if let Some(item) = model.row_data(index) {
+            if !item.id.as_str().is_empty() {
+                covers.insert(item.id.to_string(), item.cover.clone());
+            }
+        }
+    }
+    covers
+}
+
+fn library_playlist_items_rendered(
     items: &[netease::PlaylistDto],
     covers: &CoverImages,
+    existing: &HashMap<String, Image>,
 ) -> Vec<PlaylistItem> {
     let state = playlist_state()
         .lock()
@@ -2324,14 +2785,16 @@ fn library_playlist_items_with_covers(
         .iter()
         .map(|playlist| {
             let endpoint = cover_url(&playlist.cover_url, size);
+            let cover = covers
+                .get(&endpoint)
+                .map(|buffer| Image::from_rgba8(buffer.clone()))
+                .or_else(|| existing.get(&playlist.id).cloned())
+                .unwrap_or_default();
             PlaylistItem {
                 id: playlist.id.clone().into(),
                 title: playlist.name.clone().into(),
                 meta: format!("{} · {} 首", playlist.creator, playlist.track_count).into(),
-                cover: covers
-                    .get(&endpoint)
-                    .map(|buffer| Image::from_rgba8(buffer.clone()))
-                    .unwrap_or_default(),
+                cover,
                 tint: color_for(&playlist.id),
                 pinned: playlist_is_pinned(&state, &playlist.id),
             }
@@ -2339,19 +2802,59 @@ fn library_playlist_items_with_covers(
         .collect()
 }
 
-fn library_visible_playlists_with_covers(
-    ordered: &[netease::PlaylistDto],
-    expanded: bool,
+fn library_track_items_rendered(
+    items: &[netease::TrackDto],
     covers: &CoverImages,
-) -> Vec<PlaylistItem> {
-    let visible = if expanded {
-        ordered.len()
-    } else {
-        ordered
-            .len()
-            .min(playlist_common_count(ordered).max(0) as usize)
-    };
-    library_playlist_items_with_covers(&ordered[..visible], covers)
+    existing: &HashMap<String, Image>,
+) -> Vec<TrackItem> {
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, track)| {
+            let endpoint = cover_url(
+                &track.cover_url,
+                track_cover_size(TrackTarget::LibraryRecent, index),
+            );
+            let cover = covers
+                .get(&endpoint)
+                .map(|buffer| Image::from_rgba8(buffer.clone()))
+                .or_else(|| existing.get(&track.id).cloned());
+            track_item(track, cover)
+        })
+        .collect()
+}
+
+fn render_library_models(
+    ui: &AppWindow,
+    raw_playlists: &[netease::PlaylistDto],
+    raw_recent: &[netease::TrackDto],
+    liked_header: Option<&netease::PlaylistDto>,
+    covers: &CoverImages,
+    update_liked: bool,
+) {
+    let query = ui.get_library_search_text();
+    let expanded = ui.get_library_playlists_expanded();
+    let view = build_library_view(raw_playlists, raw_recent, query.as_str(), expanded);
+    let existing_playlist_covers = current_library_playlist_covers(ui);
+    let existing_track_covers = current_library_track_covers(ui);
+    let playlists =
+        library_playlist_items_rendered(&view.playlists, covers, &existing_playlist_covers);
+    let tracks = library_track_items_rendered(&view.tracks, covers, &existing_track_covers);
+    ui.set_library_playlists(ModelRc::from(Rc::new(VecModel::from(playlists))));
+    ui.set_library_common_count(view.common_count);
+    ui.set_library_playlists_total(view.total);
+    ui.set_library_tracks(ModelRc::from(Rc::new(VecModel::from(tracks))));
+    ui.set_library_search_empty(view.search_empty);
+    // A search leaves the liked card untouched, matching the original search
+    // callback. Full/cache refreshes update it only when no search is active.
+    if update_liked && !view.search_active {
+        if let Some(header) = liked_header {
+            ui.set_library_liked(library_liked_item_with_covers(header, covers));
+            ui.set_library_liked_ready(true);
+        } else {
+            ui.set_library_liked_ready(false);
+        }
+    }
 }
 
 fn library_cover_endpoints(
@@ -2404,12 +2907,19 @@ async fn preload_library_covers(
     preload_covers(endpoints).await
 }
 
-fn spawn_liked_cover(state: Arc<AppState>, ui: Weak<AppWindow>, header: netease::PlaylistDto) {
+fn spawn_liked_cover(
+    state: Arc<AppState>,
+    ui: Weak<AppWindow>,
+    header: netease::PlaylistDto,
+    epoch: u64,
+    generation: u64,
+) {
     let endpoint = cover_url(&header.cover_url, 500);
     if endpoint.is_empty() {
         return;
     }
     let id = header.id.clone();
+    let guard = CoverGuard::Library { epoch, generation };
     tokio::spawn(async move {
         let Some(path) =
             tokio::time::timeout(Duration::from_secs(8), fetch_cover(&state, endpoint))
@@ -2419,6 +2929,9 @@ fn spawn_liked_cover(state: Arc<AppState>, ui: Weak<AppWindow>, header: netease:
         else {
             return;
         };
+        if !guard.valid(state.as_ref()) {
+            return;
+        }
         let decode_path = path.clone();
         let image = tokio::task::spawn_blocking(move || cover_buffer(&decode_path))
             .await
@@ -2428,7 +2941,14 @@ fn spawn_liked_cover(state: Arc<AppState>, ui: Weak<AppWindow>, header: netease:
             cover_cache::forget_path(&path);
             return;
         };
+        if !guard.valid(state.as_ref()) {
+            return;
+        }
+        let ui_state = state.clone();
         update_ui(&ui, move |ui| {
+            if !guard.valid(ui_state.as_ref()) {
+                return;
+            }
             let mut item = ui.get_library_liked();
             if item.id.as_str() != id.as_str() {
                 return;
@@ -2445,15 +2965,19 @@ fn spawn_library_covers(
     playlists: Vec<netease::PlaylistDto>,
     recent: Vec<netease::TrackDto>,
     liked: Option<netease::PlaylistDto>,
+    epoch: u64,
+    generation: u64,
 ) {
     let endpoints = library_cover_endpoints(&playlists, &recent, liked.as_ref());
     cover_cache::protect_page(endpoints.into_iter().filter(|url| !url.is_empty()));
+    let guard = CoverGuard::Library { epoch, generation };
     tokio::spawn(load_track_covers(
         state.clone(),
         ui.clone(),
         TrackTarget::LibraryRecent,
         recent,
         80,
+        guard,
     ));
     tokio::spawn(load_playlist_covers(
         state.clone(),
@@ -2461,9 +2985,10 @@ fn spawn_library_covers(
         PlaylistTarget::Library,
         playlists,
         200,
+        guard,
     ));
     if let Some(header) = liked {
-        spawn_liked_cover(state, ui, header);
+        spawn_liked_cover(state, ui, header, epoch, generation);
     }
 }
 
@@ -2551,15 +3076,20 @@ async fn fetch_cover(state: &AppState, url: String) -> Option<PathBuf> {
     if !response.status().is_success() {
         return None;
     }
-    if !response
-        .url()
+    let final_url = response.url();
+    if final_url.scheme() != "https" {
+        return None;
+    }
+    if !final_url
         .host_str()
         .is_some_and(state::is_allowed_audio_host)
     {
         return None;
     }
-    let bytes = response.bytes().await.ok()?;
-    if bytes.is_empty() || bytes.len() > 4_000_000 {
+    let bytes = crate::libnetease::read_response_limited(response, 4_000_000)
+        .await
+        .ok()?;
+    if bytes.is_empty() {
         return None;
     }
     let extension = if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
@@ -2581,6 +3111,7 @@ async fn fetch_cover(state: &AppState, url: String) -> Option<PathBuf> {
     // reader never sees a partially written cache file.
     let temporary = paths::cover_dir().join(format!("{file}.{}.tmp", rand::random::<u64>()));
     if fs::write(&temporary, &bytes).is_err() {
+        let _ = fs::remove_file(&temporary);
         return None;
     }
     if fs::rename(&temporary, &path).is_err() {
@@ -2627,6 +3158,16 @@ fn load_local_recent() -> Vec<netease::TrackDto> {
 
 fn local_recent() -> &'static Arc<Mutex<Vec<netease::TrackDto>>> {
     LOCAL_RECENT.get_or_init(|| Arc::new(Mutex::new(load_local_recent())))
+}
+
+/// Fresh local history for merges that happen after an await. Never reuse a
+/// snapshot taken before a network/preload round trip: a track played while
+/// the request is in flight must stay at the top of "最近播放".
+fn local_recent_snapshot() -> Vec<netease::TrackDto> {
+    local_recent()
+        .lock()
+        .map(|list| list.clone())
+        .unwrap_or_default()
 }
 
 fn persist_local_recent(list: &[netease::TrackDto]) {
@@ -2768,6 +3309,9 @@ fn player_window(tracks: &[netease::TrackDto], index: usize) -> (Vec<netease::Tr
 }
 
 fn save_player(player: &Arc<Mutex<Player>>, position: f32) {
+    let _save_guard = PLAYBACK_SAVE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let (queue, index, position, mode, original_queue, queue_source) = match player.lock() {
         Ok(player) => {
             if player.queue.is_empty() {
@@ -2921,8 +3465,11 @@ async fn download_audio(
         .send()
         .await
         .map_err(|error| format!("下载音源失败: {error}"))?;
-    if !response
-        .url()
+    let final_url = response.url();
+    if final_url.scheme() != "https" {
+        return Err("音源地址异常".to_string());
+    }
+    if !final_url
         .host_str()
         .is_some_and(state::is_allowed_audio_host)
     {
@@ -2961,6 +3508,52 @@ async fn download_audio(
         return Err(error);
     }
     Ok(path)
+}
+
+/// Send a finished download to the audio thread. When the audio thread is gone
+/// the `SendError` still owns the cache path, so remove it instead of leaking
+/// up to 256 MiB per play attempt.
+async fn send_audio_load(
+    tx: mpsc::Sender<AudioCmd>,
+    path: PathBuf,
+    resume_at: f32,
+    token: u64,
+    autoplay: bool,
+) -> Result<(), String> {
+    match tx.send(AudioCmd::Load {
+        path,
+        resume_at,
+        token,
+        autoplay,
+    }) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if let AudioCmd::Load { path, .. } = error.0 {
+                let _ = tokio::fs::remove_file(&path).await;
+            }
+            Err("音频播放器未启动".to_string())
+        }
+    }
+}
+
+/// Build `(id, name)` pairs for the artist links shown under the current
+/// track, dropping artists without a name and falling back to the legacy
+/// single-artist fields when the structured list is empty.
+fn artist_link_pairs(track: &netease::TrackDto) -> Vec<(String, String)> {
+    if track.artists.is_empty() {
+        if track.artist.is_empty() {
+            Vec::new()
+        } else {
+            vec![(track.artist_id.clone(), track.artist.clone())]
+        }
+    } else {
+        track
+            .artists
+            .iter()
+            .filter(|artist| !artist.name.is_empty())
+            .map(|artist| (artist.id.clone(), artist.name.clone()))
+            .collect()
+    }
 }
 
 fn start_track(
@@ -3019,7 +3612,6 @@ fn start_track(
         let position = if same_track {
             player.resume_position
         } else {
-            player.resume_position = 0.0;
             0.0
         };
         let resume_at = if position > 0.5 && position + 3.0 < duration {
@@ -3027,6 +3619,10 @@ fn start_track(
         } else {
             0.0
         };
+        // Consume the saved/restored resume point once; keeping it around
+        // makes a finished track restart from the old position or makes the
+        // previous button seek instead of switching tracks.
+        player.resume_position = 0.0;
         (resume_at, player.queue.clone(), player.index as i32)
     };
     logger::log(
@@ -3070,32 +3666,20 @@ fn start_track(
                 TrackTarget::Recent,
                 vec![new_track],
                 1,
+                CoverGuard::Epoch(state.session_epoch()),
             ));
         }
     }
     let title = track.name.clone();
     let artist = track.artist.clone();
     let album = track.album.clone();
-    let artist_links = if track.artists.is_empty() {
-        if track.artist.is_empty() {
-            Vec::new()
-        } else {
-            vec![ArtistLinkItem {
-                id: track.artist_id.clone().into(),
-                name: track.artist.clone().into(),
-            }]
-        }
-    } else {
-        track
-            .artists
-            .iter()
-            .filter(|artist| !artist.name.is_empty())
-            .map(|artist| ArtistLinkItem {
-                id: artist.id.clone().into(),
-                name: artist.name.clone().into(),
-            })
-            .collect()
-    };
+    let artist_links = artist_link_pairs(&track)
+        .into_iter()
+        .map(|(id, name)| ArtistLinkItem {
+            id: id.into(),
+            name: name.into(),
+        })
+        .collect::<Vec<ArtistLinkItem>>();
     let media_title = title.clone();
     let media_artist = artist.clone();
     let media_album = album.clone();
@@ -3142,6 +3726,10 @@ fn start_track(
         .map(|set| set.contains(&track.id))
         .unwrap_or(false);
     update_ui(&ui, move |ui| {
+        // Compare against the UI's displayed track rather than player.current:
+        // next/previous update player.current before start_track runs, so only
+        // the UI value tells whether the old artwork belongs to another song.
+        let changed = ui.get_current_id().as_str() != track_id.as_str();
         ui.set_current_id(track_id.clone().into());
         ui.set_current_liked(liked);
         ui.set_current_title(title.into());
@@ -3158,6 +3746,9 @@ fn start_track(
         ui.set_position_text(format_clock(resume_at).into());
         ui.set_duration_text(format_clock(duration).into());
         ui.set_current_cover(cover);
+        if changed {
+            reset_current_art(ui);
+        }
         ui.set_duration(duration);
         // SeekBar and the dock divide progress by duration, so progress is
         // in seconds, not a 0..1 ratio.
@@ -3228,7 +3819,7 @@ fn start_track(
     }
 
     // Cover and blurred backdrop are also independent of the audio download.
-    {
+    if !cover_endpoint.is_empty() {
         let ui = ui.clone();
         let state = state.clone();
         let generation = generation.clone();
@@ -3348,18 +3939,10 @@ fn start_track(
                 let _ = tokio::fs::remove_file(&downloaded).await;
                 return;
             }
-            if audio
-                .tx
-                .send(AudioCmd::Load {
-                    path: downloaded,
-                    resume_at,
-                    token: request,
-                    autoplay,
-                })
-                .is_err()
+            if let Err(message) =
+                send_audio_load(audio.tx.clone(), downloaded, resume_at, request, autoplay).await
             {
-                report_play_error(&ui, &generation, request, "音频播放器未启动".to_string());
-                return;
+                report_play_error(&ui, &generation, request, message);
             }
         });
     }
@@ -3426,6 +4009,22 @@ fn natural_next_index(index: usize, len: usize, mode: PlayMode) -> Option<usize>
         PlayMode::Sequential => Some(index + 1),
         PlayMode::Loop | PlayMode::Shuffle => Some((index + 1) % len),
     }
+}
+
+/// Whether a natural track end advances to the same queue entry, meaning the
+/// existing local cache can be replayed instead of a full resolve/download.
+fn natural_next_is_local_replay(index: usize, len: usize, mode: PlayMode) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let index = index.min(len - 1);
+    natural_next_index(index, len, mode).is_some_and(|next| next == index)
+}
+
+/// Previous/restart decision for the previous button: restart the current
+/// track only when the loaded audio is past three seconds.
+fn prev_should_restart(current_loaded_position: Option<f32>) -> bool {
+    current_loaded_position.is_some_and(|position| position.is_finite() && position > 3.0)
 }
 
 fn manual_next_index(index: usize, len: usize, mode: PlayMode) -> Option<usize> {
@@ -3615,11 +4214,18 @@ fn play_prev_manual(
     generation: &Arc<AtomicU64>,
     prefs: &Arc<Mutex<Prefs>>,
 ) {
-    if current_position(audio, player, generation) > 3.0 {
+    let token = generation.load(Ordering::Relaxed);
+    let loaded_position = audio.snapshot.lock().ok().and_then(|snapshot| {
+        if snapshot.token == token && snapshot.loaded && snapshot.position.is_finite() {
+            Some(snapshot.position.max(0.0))
+        } else {
+            None
+        }
+    });
+    if prev_should_restart(loaded_position) {
         if let Ok(mut player) = player.lock() {
             player.resume_position = 0.0;
         }
-        let token = generation.load(Ordering::Relaxed);
         let _ = audio.tx.send(AudioCmd::Seek { value: 0.0, token });
         if let Some(ui) = ui.upgrade() {
             ui.set_progress(0.0);
@@ -3658,7 +4264,7 @@ fn play_next_natural(
     generation: &Arc<AtomicU64>,
     prefs: &Arc<Mutex<Prefs>>,
 ) {
-    let track = {
+    let (track, replay_request) = {
         let mut player = match player.lock() {
             Ok(player) => player,
             Err(_) => return,
@@ -3676,12 +4282,68 @@ fn play_next_natural(
             set_media_playing(false);
             return;
         };
+        let repeat_local =
+            natural_next_is_local_replay(player.index, player.queue.len(), player.mode);
+        let request = if repeat_local {
+            Some(generation.fetch_add(1, Ordering::Relaxed) + 1)
+        } else {
+            None
+        };
         player.index = next;
         let track = player.queue[next].clone();
         player.current = Some(track.clone());
         player.resume_position = 0.0;
-        track
+        if let Some(request) = request {
+            player.instance = player.instance.saturating_add(1);
+            let instance = player.instance;
+            if player.reported_instance != instance {
+                player.pending_report = Some(PlayReport {
+                    token: request,
+                    instance,
+                    track_id: track.id.clone(),
+                    source_id: if player.queue_source.id.is_empty() {
+                        "0".to_string()
+                    } else {
+                        player.queue_source.id.clone()
+                    },
+                });
+            }
+        }
+        (track, request)
     };
+    if let Some(request) = replay_request {
+        // Single-track repeat (or a one-song Loop/Shuffle queue): replay the
+        // cached file in place without re-resolving/downloading it. The cover,
+        // album and lyric text stay on screen for the same track.
+        CURRENT_TRIAL.store(false, Ordering::Relaxed);
+        set_media_playing(false);
+        if audio
+            .tx
+            .send(AudioCmd::Replay {
+                token: request,
+                autoplay: true,
+            })
+            .is_err()
+        {
+            report_play_error(ui, generation, request, "音频播放器未启动".to_string());
+            return;
+        }
+        let duration = track.duration_ms as f32 / 1000.0;
+        update_ui(ui, move |ui| {
+            ui.set_progress(0.0);
+            ui.set_position_text("00:00".into());
+            ui.set_duration_text(format_clock(duration).into());
+            ui.set_duration(duration);
+            ui.set_lyric_index(-1);
+            ui.set_lyric_follow(true);
+            ui.set_lyric_scroll_y(0.0);
+            ui.set_loading(true);
+            ui.set_playing(true);
+            ui.set_seeking(false);
+            ui.set_status_text("正在加载音源…".into());
+        });
+        return;
+    }
     play_queued_track(
         track, runtime, state, ui, audio, player, lyrics, generation, prefs,
     );
@@ -3862,7 +4524,16 @@ async fn preload_covers(endpoints: Vec<String>) -> CoverImages {
 /// Render the home feed models. Shared by the first-frame cache snapshot and
 /// the refreshed result. Cached artwork is decoded from disk first; misses are
 /// left as gradients for the caller's background cover requests.
-async fn render_home_models(ui: &Weak<AppWindow>, home: &netease::HomeFeed) {
+async fn render_home_models(
+    state: &Arc<AppState>,
+    ui: &Weak<AppWindow>,
+    home: &netease::HomeFeed,
+    epoch: u64,
+    generation: u64,
+) {
+    if !home_generation_valid(state.as_ref(), epoch, generation) {
+        return;
+    }
     // Slint's TrackItem/PlaylistItem contain non-Send image handles, so the
     // conversion must happen inside the event-loop closure. HomeFeed itself
     // is plain data and can cross threads.
@@ -3882,7 +4553,14 @@ async fn render_home_models(ui: &Weak<AppWindow>, home: &netease::HomeFeed) {
         ),
     );
     let covers = preload_covers(preload).await;
+    if !home_generation_valid(state.as_ref(), epoch, generation) {
+        return;
+    }
+    let ui_state = state.clone();
     update_ui(ui, move |ui| {
+        if !home_generation_valid(ui_state.as_ref(), epoch, generation) {
+            return;
+        }
         let parts = home_parts(&home);
         let daily_first = home.daily.first().cloned();
         let daily_count = home.daily.len();
@@ -3959,7 +4637,9 @@ fn spawn_home_covers(
     ui: Weak<AppWindow>,
     home: &netease::HomeFeed,
     epoch: u64,
+    generation: u64,
 ) {
+    let guard = CoverGuard::Home { epoch, generation };
     let parts = home_parts(home);
     let endpoints = home_cover_endpoints(home);
     cover_cache::protect_page(endpoints.into_iter().filter(|url| !url.is_empty()));
@@ -3970,6 +4650,7 @@ fn spawn_home_covers(
     let feature_cover = parts.feature.clone();
     if let Some(track) = daily_first_cover {
         let endpoint = cover_url(&track.cover_url, 500);
+        let daily_track_id = track.id.clone();
         if !endpoint.is_empty() {
             let cover_state = state.clone();
             let cover_ui = ui.clone();
@@ -3982,7 +4663,7 @@ fn spawn_home_covers(
                 .ok()
                 .flatten()
                 {
-                    if cover_state.session_epoch() != epoch {
+                    if !guard.valid(cover_state.as_ref()) {
                         return;
                     }
                     let decode_path = path.clone();
@@ -3994,8 +4675,25 @@ fn spawn_home_covers(
                         cover_cache::forget_path(&path);
                         return;
                     };
+                    if !guard.valid(cover_state.as_ref()) {
+                        return;
+                    }
+                    let ui_state = cover_state.clone();
                     update_ui(&cover_ui, move |ui| {
+                        if !guard.valid(ui_state.as_ref()) {
+                            return;
+                        }
+                        let same_track = ui
+                            .get_daily_tracks()
+                            .row_data(0)
+                            .is_some_and(|item| item.id.as_str() == daily_track_id.as_str());
+                        if !same_track {
+                            return;
+                        }
                         let mut item = ui.get_daily_feature();
+                        if item.id.as_str() != "daily" {
+                            return;
+                        }
                         item.cover = Image::from_rgba8(image);
                         ui.set_daily_feature(item);
                     });
@@ -4005,6 +4703,7 @@ fn spawn_home_covers(
     }
     if let Some(playlist) = feature_cover {
         let endpoint = cover_url(&playlist.cover_url, 500);
+        let feature_id = playlist.id.clone();
         if !endpoint.is_empty() {
             let cover_state = state.clone();
             let cover_ui = ui.clone();
@@ -4017,7 +4716,7 @@ fn spawn_home_covers(
                 .ok()
                 .flatten()
                 {
-                    if cover_state.session_epoch() != epoch {
+                    if !guard.valid(cover_state.as_ref()) {
                         return;
                     }
                     let decode_path = path.clone();
@@ -4029,8 +4728,18 @@ fn spawn_home_covers(
                         cover_cache::forget_path(&path);
                         return;
                     };
+                    if !guard.valid(cover_state.as_ref()) {
+                        return;
+                    }
+                    let ui_state = cover_state.clone();
                     update_ui(&cover_ui, move |ui| {
+                        if !guard.valid(ui_state.as_ref()) {
+                            return;
+                        }
                         let mut item = ui.get_feature_playlist();
+                        if item.id.as_str() != feature_id.as_str() {
+                            return;
+                        }
                         item.cover = Image::from_rgba8(image);
                         ui.set_feature_playlist(item);
                     });
@@ -4049,6 +4758,7 @@ fn spawn_home_covers(
             target,
             tracks,
             limit,
+            guard,
         ));
     }
     tokio::spawn(load_playlist_covers(
@@ -4057,6 +4767,7 @@ fn spawn_home_covers(
         PlaylistTarget::Home,
         parts.shelf,
         10,
+        guard,
     ));
     tokio::spawn(load_playlist_covers(
         state.clone(),
@@ -4064,6 +4775,7 @@ fn spawn_home_covers(
         PlaylistTarget::RecommendAll,
         parts.recommend_all,
         30,
+        guard,
     ));
 }
 
@@ -4094,10 +4806,6 @@ fn load_home(
                 ),
             );
         }
-        let local = local_recent()
-            .lock()
-            .map(|list| list.clone())
-            .unwrap_or_default();
         let in_memory_home = {
             if !same_account {
                 None
@@ -4127,19 +4835,23 @@ fn load_home(
             .map(|cache| cache.to_home_feed())
             .or(in_memory_home);
         if let Some(cache) = &cached {
+            if !home_generation_valid(state.as_ref(), epoch, generation) {
+                return;
+            }
             let mut snapshot = cache.to_home_feed();
-            snapshot.recent = merge_recent(&local, &snapshot.recent);
-            render_home_models(&ui, &snapshot).await;
-            spawn_home_covers(state.clone(), ui.clone(), &snapshot, epoch);
+            snapshot.recent = merge_recent(&local_recent_snapshot(), &snapshot.recent);
+            render_home_models(&state, &ui, &snapshot, epoch, generation).await;
+            if !home_generation_valid(state.as_ref(), epoch, generation) {
+                return;
+            }
+            spawn_home_covers(state.clone(), ui.clone(), &snapshot, epoch, generation);
             set_catalog_owner(&HOME_ACCOUNT, &account_id);
         }
 
         let fresh = match netease::home_feed(&state).await {
             Ok(home) => home,
             Err(error) => {
-                if state.session_epoch() != epoch
-                    || HOME_GENERATION.load(Ordering::Relaxed) != generation
-                {
+                if !home_generation_valid(state.as_ref(), epoch, generation) {
                     return;
                 }
                 if let Some(cache) = &cached {
@@ -4149,27 +4861,48 @@ fn load_home(
                         &format!("refresh failed, using cache date={}: {error}", cache.date),
                     );
                     let mut fallback = cache.to_home_feed();
-                    fallback.recent = merge_recent(&local, &fallback.recent);
+                    fallback.recent = merge_recent(&local_recent_snapshot(), &fallback.recent);
                     fallback.error = Some(format!("使用缓存：{error}"));
                     let message = fallback.error.clone().unwrap_or_default();
-                    render_home_models(&ui, &fallback).await;
-                    spawn_home_covers(state.clone(), ui.clone(), &fallback, epoch);
-                    update_ui(&ui, move |ui| ui.set_status_text(message.into()));
+                    render_home_models(&state, &ui, &fallback, epoch, generation).await;
+                    if !home_generation_valid(state.as_ref(), epoch, generation) {
+                        return;
+                    }
+                    spawn_home_covers(state.clone(), ui.clone(), &fallback, epoch, generation);
+                    let status_state = state.clone();
+                    update_ui(&ui, move |ui| {
+                        if home_generation_valid(status_state.as_ref(), epoch, generation) {
+                            ui.set_status_text(message.into());
+                        }
+                    });
                 } else if let Some(previous) = &previous_home {
                     let mut fallback = netease::HomeFeed::clone(previous);
-                    fallback.recent = merge_recent(&local, &fallback.recent);
+                    fallback.recent = merge_recent(&local_recent_snapshot(), &fallback.recent);
                     fallback.error = Some(format!("刷新失败，保留上次内容：{error}"));
                     let message = fallback.error.clone().unwrap_or_default();
-                    render_home_models(&ui, &fallback).await;
-                    spawn_home_covers(state.clone(), ui.clone(), &fallback, epoch);
-                    update_ui(&ui, move |ui| ui.set_status_text(message.into()));
+                    render_home_models(&state, &ui, &fallback, epoch, generation).await;
+                    if !home_generation_valid(state.as_ref(), epoch, generation) {
+                        return;
+                    }
+                    spawn_home_covers(state.clone(), ui.clone(), &fallback, epoch, generation);
+                    let status_state = state.clone();
+                    update_ui(&ui, move |ui| {
+                        if home_generation_valid(status_state.as_ref(), epoch, generation) {
+                            ui.set_status_text(message.into());
+                        }
+                    });
                 } else {
-                    update_ui(&ui, move |ui| ui.set_status_text(error.into()));
+                    let status_state = state.clone();
+                    update_ui(&ui, move |ui| {
+                        if home_generation_valid(status_state.as_ref(), epoch, generation) {
+                            ui.set_status_text(error.into());
+                        }
+                    });
                 }
                 return;
             }
         };
-        if state.session_epoch() != epoch || HOME_GENERATION.load(Ordering::Relaxed) != generation {
+        if !home_generation_valid(state.as_ref(), epoch, generation) {
             return;
         }
         let mut home = if let Some(previous) = &previous_home {
@@ -4186,7 +4919,7 @@ fn load_home(
                 "home feed incomplete, not caching for today",
             );
         }
-        home.recent = merge_recent(&local, &home.recent);
+        home.recent = merge_recent(&local_recent_snapshot(), &home.recent);
         let home_error = home.error.clone();
         if let Ok(mut catalog) = catalog.lock() {
             catalog.recent = home.recent.clone();
@@ -4194,9 +4927,16 @@ fn load_home(
             catalog.new_songs = home.new_songs.clone();
             catalog.playlists = home.recommended.clone();
         }
-        render_home_models(&ui, &home).await;
+        render_home_models(&state, &ui, &home, epoch, generation).await;
+        if !home_generation_valid(state.as_ref(), epoch, generation) {
+            return;
+        }
         set_catalog_owner(&HOME_ACCOUNT, &account_id);
+        let status_state = state.clone();
         update_ui(&ui, move |ui| {
+            if !home_generation_valid(status_state.as_ref(), epoch, generation) {
+                return;
+            }
             if let Some(error) = home_error {
                 ui.set_status_text(error.into());
             } else if !ui.get_login_open() {
@@ -4204,7 +4944,7 @@ fn load_home(
             }
         });
 
-        spawn_home_covers(state.clone(), ui.clone(), &home, epoch);
+        spawn_home_covers(state.clone(), ui.clone(), &home, epoch, generation);
     });
 }
 
@@ -4221,55 +4961,60 @@ fn load_library(
             .account()
             .map(|account| account.user_id)
             .unwrap_or_default();
-        let local = local_recent()
-            .lock()
-            .map(|list| list.clone())
-            .unwrap_or_default();
         let same_account = catalog_owner(&LIBRARY_ACCOUNT) == account_id;
         let cached = library_cache::load().filter(|cache| cache.matches(&account_id));
         if let Some(cache) = &cached {
+            if !library_generation_valid(state.as_ref(), epoch, generation) {
+                return;
+            }
+            let ordered = ordered_library_playlists(&cache.playlists);
+            let liked_header = cache.liked_header.clone();
+            let cached_remote_recent = cache.recent.clone();
+            let cached_liked_ids = cache.liked_ids.clone();
+            let preload_recent = merge_recent(&local_recent_snapshot(), &cached_remote_recent);
+            let covers =
+                preload_library_covers(&ordered, &preload_recent, liked_header.as_ref()).await;
+            if !library_generation_valid(state.as_ref(), epoch, generation) {
+                return;
+            }
+            // Recompute after the preload await so songs played while it was
+            // in flight stay at the top of the recent list.
+            let recent_tracks = merge_recent(&local_recent_snapshot(), &cached_remote_recent);
             set_catalog_owner(&LIBRARY_ACCOUNT, &account_id);
             if let Ok(mut set) = liked_ids().lock() {
                 if set.is_empty() {
-                    *set = cache.liked_ids.iter().cloned().collect();
+                    *set = cached_liked_ids.iter().cloned().collect();
                 }
             }
-            let cached_recent = merge_recent(&local, &cache.recent);
-            let ordered = ordered_library_playlists(&cache.playlists);
-            let common_count = playlist_common_count(&ordered);
-            let liked_header = cache.liked_header.clone();
             if let Ok(mut catalog) = catalog.lock() {
                 catalog.library_playlists = ordered.clone();
-                catalog.library_recent = cached_recent.clone();
+                catalog.library_recent = recent_tracks.clone();
             }
-            let covers =
-                preload_library_covers(&ordered, &cached_recent, liked_header.as_ref()).await;
-            let spawn_ordered = ordered.clone();
-            let spawn_recent = cached_recent.clone();
-            let spawn_liked = liked_header.clone();
+            let ui_state = state.clone();
+            let ui_ordered = ordered.clone();
+            let ui_recent = recent_tracks.clone();
+            let ui_liked = liked_header.clone();
             update_ui(&ui, move |ui| {
-                let expanded = ui.get_library_playlists_expanded();
-                ui.set_library_playlists(ModelRc::from(Rc::new(VecModel::from(
-                    library_visible_playlists_with_covers(&ordered, expanded, &covers),
-                ))));
-                ui.set_library_common_count(common_count);
-                ui.set_library_playlists_total(ordered.len() as i32);
-                ui.set_library_tracks(ModelRc::from(Rc::new(VecModel::from(
-                    track_items_with_covers(&cached_recent, TrackTarget::LibraryRecent, &covers),
-                ))));
-                if let Some(header) = &liked_header {
-                    ui.set_library_liked(library_liked_item_with_covers(header, &covers));
-                    ui.set_library_liked_ready(true);
-                } else {
-                    ui.set_library_liked_ready(false);
+                if !library_generation_valid(ui_state.as_ref(), epoch, generation) {
+                    return;
                 }
+                render_library_models(
+                    ui,
+                    &ui_ordered,
+                    &ui_recent,
+                    ui_liked.as_ref(),
+                    &covers,
+                    true,
+                );
             });
             spawn_library_covers(
                 state.clone(),
                 ui.clone(),
-                spawn_ordered,
-                spawn_recent,
-                spawn_liked,
+                ordered,
+                recent_tracks,
+                liked_header,
+                epoch,
+                generation,
             );
         }
 
@@ -4303,9 +5048,7 @@ fn load_library(
 
         match netease::library_data(&state).await {
             Ok(data) => {
-                if state.session_epoch() != epoch
-                    || LIBRARY_GENERATION.load(Ordering::Relaxed) != generation
-                {
+                if !library_generation_valid(state.as_ref(), epoch, generation) {
                     return;
                 }
                 let Some(merged) = library_cache::merge(previous.as_ref(), &data, &account_id)
@@ -4313,11 +5056,24 @@ fn load_library(
                     return;
                 };
                 library_cache::save(&merged);
-                set_catalog_owner(&LIBRARY_ACCOUNT, &account_id);
                 let ordered_playlists = ordered_library_playlists(&merged.playlists);
-                let common_count = playlist_common_count(&ordered_playlists);
-                let recent_tracks = merge_recent(&local, &merged.recent);
+                let liked_header = merged.liked_header.clone();
+                let merged_recent = merged.recent.clone();
+                let merged_liked_ids = merged.liked_ids.clone();
+                let preload_recent = merge_recent(&local_recent_snapshot(), &merged_recent);
                 let library_error = data.error.clone();
+                let liked_ok = data.liked_ok;
+                let covers = preload_library_covers(
+                    &ordered_playlists,
+                    &preload_recent,
+                    liked_header.as_ref(),
+                )
+                .await;
+                if !library_generation_valid(state.as_ref(), epoch, generation) {
+                    return;
+                }
+                let recent_tracks = merge_recent(&local_recent_snapshot(), &merged_recent);
+                set_catalog_owner(&LIBRARY_ACCOUNT, &account_id);
                 if let Ok(mut catalog) = catalog.lock() {
                     catalog.library_playlists = ordered_playlists.clone();
                     catalog.library_recent = recent_tracks.clone();
@@ -4327,7 +5083,7 @@ fn load_library(
                     .map(|set| !set.is_empty())
                     .unwrap_or(false);
                 if !likes_pending {
-                    let should_restore = if data.liked_ok {
+                    let should_restore = if liked_ok {
                         true
                     } else {
                         liked_ids()
@@ -4337,44 +5093,26 @@ fn load_library(
                     };
                     if should_restore {
                         if let Ok(mut set) = liked_ids().lock() {
-                            *set = merged.liked_ids.iter().cloned().collect();
+                            *set = merged_liked_ids.iter().cloned().collect();
                         }
                     }
                 }
-                let liked_header = merged.liked_header.clone();
-                let covers = preload_library_covers(
-                    &ordered_playlists,
-                    &recent_tracks,
-                    liked_header.as_ref(),
-                )
-                .await;
-                let spawn_ordered = ordered_playlists.clone();
-                let spawn_recent = recent_tracks.clone();
-                let spawn_liked = liked_header.clone();
+                let ui_state = state.clone();
+                let ui_ordered = ordered_playlists.clone();
+                let ui_recent = recent_tracks.clone();
+                let ui_liked = liked_header.clone();
                 update_ui(&ui, move |ui| {
-                    let expanded = ui.get_library_playlists_expanded();
-                    ui.set_library_playlists(ModelRc::from(Rc::new(VecModel::from(
-                        library_visible_playlists_with_covers(
-                            &ordered_playlists,
-                            expanded,
-                            &covers,
-                        ),
-                    ))));
-                    ui.set_library_common_count(common_count);
-                    ui.set_library_playlists_total(ordered_playlists.len() as i32);
-                    ui.set_library_tracks(ModelRc::from(Rc::new(VecModel::from(
-                        track_items_with_covers(
-                            &recent_tracks,
-                            TrackTarget::LibraryRecent,
-                            &covers,
-                        ),
-                    ))));
-                    if let Some(header) = &liked_header {
-                        ui.set_library_liked(library_liked_item_with_covers(header, &covers));
-                        ui.set_library_liked_ready(true);
-                    } else {
-                        ui.set_library_liked_ready(false);
+                    if !library_generation_valid(ui_state.as_ref(), epoch, generation) {
+                        return;
                     }
+                    render_library_models(
+                        ui,
+                        &ui_ordered,
+                        &ui_recent,
+                        ui_liked.as_ref(),
+                        &covers,
+                        true,
+                    );
                     let current_id = ui.get_current_id().to_string();
                     let liked = liked_ids()
                         .lock()
@@ -4387,19 +5125,27 @@ fn load_library(
                         ui.set_status_text("".into());
                     }
                 });
+                if !library_generation_valid(state.as_ref(), epoch, generation) {
+                    return;
+                }
                 spawn_library_covers(
                     state.clone(),
                     ui.clone(),
-                    spawn_ordered,
-                    spawn_recent,
-                    spawn_liked,
+                    ordered_playlists,
+                    recent_tracks,
+                    liked_header,
+                    epoch,
+                    generation,
                 );
             }
             Err(error) => {
-                if state.session_epoch() == epoch
-                    && LIBRARY_GENERATION.load(Ordering::Relaxed) == generation
-                {
-                    update_ui(&ui, move |ui| ui.set_status_text(error.into()));
+                if library_generation_valid(state.as_ref(), epoch, generation) {
+                    let status_state = state.clone();
+                    update_ui(&ui, move |ui| {
+                        if library_generation_valid(status_state.as_ref(), epoch, generation) {
+                            ui.set_status_text(error.into());
+                        }
+                    });
                 }
             }
         }
@@ -4456,7 +5202,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let detail_history = Arc::new(Mutex::new(Vec::<DetailEntry>::new()));
     let detail_back_target = Arc::new(Mutex::new(None::<DetailEntry>));
     let last_detail_target = Arc::new(Mutex::new(None::<(String, String)>));
-    let search_origin = Arc::new(Mutex::new(None::<SearchOrigin>));
+    let search_origin = Arc::new(Mutex::new(Vec::<SearchOrigin>::new()));
     let prefs = Arc::new(Mutex::new(load_prefs()));
     let snapshot = prefs
         .lock()
@@ -4496,11 +5242,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let generation = generation.clone();
         let timer = Timer::default();
         timer.start(TimerMode::Repeated, Duration::from_secs(5), move || {
-            if !player
+            let has_queue = player
                 .lock()
-                .map(|player| player.queue.is_empty())
-                .unwrap_or(true)
-            {
+                .map(|player| !player.queue.is_empty())
+                .unwrap_or(false);
+            if has_queue {
                 let position = current_position(&audio, &player, &generation);
                 save_player(&player, position);
             }
@@ -4577,6 +5323,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let detail_generation = detail_generation.clone();
         let detail_history = detail_history.clone();
         let detail_back_target = detail_back_target.clone();
+        let search_origin = search_origin.clone();
         let mut handled = false;
         let timer = Timer::default();
         timer.start(TimerMode::Repeated, Duration::from_secs(1), move || {
@@ -4589,6 +5336,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     update_ui(&weak, move |ui| {
                         ui.set_logged_in(true);
                         ui.set_login_open(false);
+                        if !was_logged_in {
+                            clear_library_liked(ui);
+                        }
                         let initial = initial_for(&account.nickname);
                         ui.set_account_name(account.nickname.into());
                         ui.set_account_id(account.user_id.into());
@@ -4620,6 +5370,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Ok(mut history) = detail_history.lock() {
                 history.clear();
             }
+            if let Ok(mut stack) = search_origin.lock() {
+                clear_search_origin(&mut stack);
+            }
             if let Ok(mut catalog) = catalog.lock() {
                 catalog.detail.clear();
                 catalog.search_songs.clear();
@@ -4635,6 +5388,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Ok(mut set) = liked_ids().lock() {
                 set.clear();
             }
+            if let Ok(mut list) = local_recent().lock() {
+                list.clear();
+            }
+            let _ = fs::remove_file(paths::data_dir().join("recent-played.json"));
             if let Some(ui) = weak.upgrade() {
                 let was_open = ui.get_login_open();
                 ui.set_logged_in(false);
@@ -4642,6 +5399,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ui.set_account_id("".into());
                 ui.set_account_initial("D".into());
                 ui.set_current_liked(false);
+                clear_library_liked(&ui);
+                ui.set_library_search_text("".into());
+                ui.set_library_search_empty(false);
                 ui.set_library_playlists(ModelRc::from(Rc::new(VecModel::from(
                     Vec::<PlaylistItem>::new(),
                 ))));
@@ -4705,6 +5465,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ui.set_queue_open(false);
                 ui.set_login_open(true);
                 ui.set_status_text("登录已过期，请重新扫码；VIP 歌曲将只能试听".into());
+                ui.set_search_has_origin(false);
                 switch_page(&ui, "home");
                 if !was_open {
                     ui.invoke_refresh_qr();
@@ -4836,6 +5597,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             TrackTarget::Recent,
             cover_tracks,
             80,
+            CoverGuard::Epoch(state.session_epoch()),
         ));
     }
 
@@ -4902,11 +5664,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_else(|| snapshot.quality.clone())
         };
         let quality_text = quality_label(&restored_quality).to_string();
+        let restored_artist_links = artist_link_pairs(&track)
+            .into_iter()
+            .map(|(id, name)| ArtistLinkItem {
+                id: id.into(),
+                name: name.into(),
+            })
+            .collect::<Vec<ArtistLinkItem>>();
+        let restored_track_quality = track_quality_map()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&track.id).cloned())
+            .unwrap_or_default();
+        let restored_liked = liked_ids()
+            .lock()
+            .map(|set| set.contains(&track.id))
+            .unwrap_or(false);
         ui.set_current_id(track.id.clone().into());
+        ui.set_current_liked(restored_liked);
         ui.set_current_title(track.name.clone().into());
         ui.set_current_artist(track.artist.clone().into());
         ui.set_current_album(track.album.clone().into());
+        ui.set_current_artist_id(track.artist_id.clone().into());
+        ui.set_current_album_id(track.album_id.clone().into());
+        ui.set_current_artists(ModelRc::from(Rc::new(VecModel::from(
+            restored_artist_links,
+        ))));
         ui.set_current_quality(quality_text.into());
+        ui.set_current_track_quality(restored_track_quality.into());
         ui.set_queue_tracks(ModelRc::from(Rc::new(VecModel::from(track_items_for_ui(
             &player
                 .lock()
@@ -4991,6 +5776,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 update_ui(&weak, move |ui| {
                     ui.set_logged_in(true);
                     ui.set_login_open(false);
+                    clear_library_liked(ui);
                     let initial = initial_for(&account.nickname);
                     ui.set_account_name(account.nickname.into());
                     ui.set_account_id(account.user_id.into());
@@ -5006,7 +5792,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 match auth::qr_login_start(&state).await {
                     Ok(start) => {
                         let qr_url = start.qr_url.clone();
+                        let qr_generation_ui = qr_generation.clone();
                         update_ui(&weak, move |ui| {
+                            if qr_generation_ui.load(Ordering::Relaxed) != request {
+                                return;
+                            }
                             ui.set_status_text("打开网易云 App 扫码".into());
                             if let Some(image) = qr_image(&qr_url) {
                                 ui.set_qr_image(image);
@@ -5021,14 +5811,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             let now = Instant::now();
                             if now >= deadline {
-                                update_ui(&weak, |ui| {
-                                    ui.set_status_text("二维码已过期，请刷新".into())
-                                });
+                                if qr_generation.load(Ordering::Relaxed) == request {
+                                    let qr_generation_ui = qr_generation.clone();
+                                    update_ui(&weak, move |ui| {
+                                        if qr_generation_ui.load(Ordering::Relaxed) == request {
+                                            ui.set_status_text("二维码已过期，请刷新".into());
+                                        }
+                                    });
+                                }
                                 break;
                             }
                             let remaining = (deadline - now).as_secs() + 1;
+                            let qr_generation_ui = qr_generation.clone();
                             update_ui(&weak, move |ui| {
-                                ui.set_status_text(qr_countdown_text(remaining).into())
+                                if qr_generation_ui.load(Ordering::Relaxed) == request {
+                                    ui.set_status_text(qr_countdown_text(remaining).into());
+                                }
                             });
                             tokio::time::sleep(Duration::from_millis(1800)).await;
                             if qr_generation.load(Ordering::Relaxed) != request {
@@ -5037,90 +5835,130 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             match auth::qr_login_poll(&state, key.clone()).await {
                                 Ok(poll) => {
                                     attempt = 0;
-                                    if qr_generation.load(Ordering::Relaxed) != request {
-                                        break;
-                                    }
-                                    if let Some(account) = poll.account.clone() {
-                                        let needs_profile = account.user_id.is_empty();
-                                        update_ui(&weak, move |ui| {
-                                            ui.set_logged_in(true);
-                                            ui.set_login_open(false);
-                                            let initial = initial_for(&account.nickname);
-                                            ui.set_account_name(account.nickname.into());
-                                            ui.set_account_id(account.user_id.into());
-                                            ui.set_account_initial(initial.into());
-                                            ui.set_cookie_text("".into());
-                                            ui.set_status_text("登录成功，正在同步音乐库…".into());
-                                        });
-                                        load_home(
-                                            &task_runtime,
-                                            state.clone(),
-                                            weak.clone(),
-                                            catalog.clone(),
-                                        );
-                                        load_library(
-                                            &task_runtime,
-                                            state.clone(),
-                                            weak.clone(),
-                                            catalog.clone(),
-                                        );
-                                        if needs_profile {
-                                            let recovery_state = state.clone();
-                                            let recovery_weak = weak.clone();
-                                            let recovery_catalog = catalog.clone();
-                                            let recovery_runtime = task_runtime.clone();
-                                            task_runtime.spawn(async move {
-                                                for delay in [2u64, 5, 15] {
-                                                    tokio::time::sleep(Duration::from_secs(delay))
+                                    let generation_matches =
+                                        qr_generation.load(Ordering::Relaxed) == request;
+                                    let decision = qr_poll_decision(
+                                        poll.account.is_some(),
+                                        generation_matches,
+                                        poll.code,
+                                    );
+                                    match decision {
+                                        QrPollDecision::ApplyLogin => {
+                                            // The backend already committed the login;
+                                            // cancel any competing QR loop and apply it.
+                                            qr_generation.fetch_add(1, Ordering::Relaxed);
+                                            let Some(account) = poll.account.clone() else {
+                                                break;
+                                            };
+                                            let needs_profile = account.user_id.is_empty();
+                                            update_ui(&weak, move |ui| {
+                                                ui.set_logged_in(true);
+                                                ui.set_login_open(false);
+                                                clear_library_liked(ui);
+                                                let initial = initial_for(&account.nickname);
+                                                ui.set_account_name(account.nickname.into());
+                                                ui.set_account_id(account.user_id.into());
+                                                ui.set_account_initial(initial.into());
+                                                ui.set_cookie_text("".into());
+                                                ui.set_status_text(
+                                                    "登录成功，正在同步音乐库…".into(),
+                                                );
+                                            });
+                                            load_home(
+                                                &task_runtime,
+                                                state.clone(),
+                                                weak.clone(),
+                                                catalog.clone(),
+                                            );
+                                            load_library(
+                                                &task_runtime,
+                                                state.clone(),
+                                                weak.clone(),
+                                                catalog.clone(),
+                                            );
+                                            if needs_profile {
+                                                let recovery_state = state.clone();
+                                                let recovery_weak = weak.clone();
+                                                let recovery_catalog = catalog.clone();
+                                                let recovery_runtime = task_runtime.clone();
+                                                task_runtime.spawn(async move {
+                                                    for delay in [2u64, 5, 15] {
+                                                        tokio::time::sleep(Duration::from_secs(
+                                                            delay,
+                                                        ))
                                                         .await;
-                                                    let Some(account) =
-                                                        auth::recover_account(&recovery_state)
-                                                            .await
-                                                    else {
-                                                        continue;
-                                                    };
-                                                    update_ui(&recovery_weak, move |ui| {
-                                                        ui.set_logged_in(true);
-                                                        let initial =
-                                                            initial_for(&account.nickname);
-                                                        ui.set_account_name(
-                                                            account.nickname.into(),
+                                                        let Some(account) =
+                                                            auth::recover_account(&recovery_state)
+                                                                .await
+                                                        else {
+                                                            continue;
+                                                        };
+                                                        update_ui(&recovery_weak, move |ui| {
+                                                            ui.set_logged_in(true);
+                                                            clear_library_liked(ui);
+                                                            let initial =
+                                                                initial_for(&account.nickname);
+                                                            ui.set_account_name(
+                                                                account.nickname.into(),
+                                                            );
+                                                            ui.set_account_id(
+                                                                account.user_id.into(),
+                                                            );
+                                                            ui.set_account_initial(initial.into());
+                                                        });
+                                                        load_home(
+                                                            &recovery_runtime,
+                                                            recovery_state.clone(),
+                                                            recovery_weak.clone(),
+                                                            recovery_catalog.clone(),
                                                         );
-                                                        ui.set_account_id(account.user_id.into());
-                                                        ui.set_account_initial(initial.into());
-                                                    });
-                                                    load_home(
-                                                        &recovery_runtime,
-                                                        recovery_state.clone(),
-                                                        recovery_weak.clone(),
-                                                        recovery_catalog.clone(),
-                                                    );
-                                                    load_library(
-                                                        &recovery_runtime,
-                                                        recovery_state.clone(),
-                                                        recovery_weak.clone(),
-                                                        recovery_catalog.clone(),
-                                                    );
-                                                    break;
+                                                        load_library(
+                                                            &recovery_runtime,
+                                                            recovery_state.clone(),
+                                                            recovery_weak.clone(),
+                                                            recovery_catalog.clone(),
+                                                        );
+                                                        break;
+                                                    }
+                                                });
+                                            }
+                                            break;
+                                        }
+                                        QrPollDecision::Ignore => break,
+                                        QrPollDecision::UpdateContinue
+                                        | QrPollDecision::UpdateStop => {
+                                            let message = poll.message.clone();
+                                            let qr_generation_ui = qr_generation.clone();
+                                            update_ui(&weak, move |ui| {
+                                                if qr_generation_ui.load(Ordering::Relaxed)
+                                                    == request
+                                                {
+                                                    ui.set_status_text(message.into());
                                                 }
                                             });
+                                            if decision == QrPollDecision::UpdateStop {
+                                                break;
+                                            }
                                         }
-                                        break;
-                                    }
-                                    let message = poll.message.clone();
-                                    update_ui(&weak, move |ui| ui.set_status_text(message.into()));
-                                    if !qr_poll_should_continue(poll.code) {
-                                        break;
                                     }
                                 }
                                 Err(error) => {
+                                    if qr_generation.load(Ordering::Relaxed) != request {
+                                        break;
+                                    }
                                     attempt = attempt.saturating_add(1);
                                     let delay = qr_retry_delay(attempt);
+                                    let qr_generation_ui = qr_generation.clone();
                                     update_ui(&weak, move |ui| {
-                                        ui.set_status_text(
-                                            format!("网络波动，正在重试（{}）：{error}", attempt)
+                                        if qr_generation_ui.load(Ordering::Relaxed) == request {
+                                            ui.set_status_text(
+                                                format!(
+                                                    "网络波动，正在重试（{}）：{error}",
+                                                    attempt
+                                                )
                                                 .into(),
-                                        )
+                                            );
+                                        }
                                     });
                                     tokio::time::sleep(delay).await;
                                 }
@@ -5133,9 +5971,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // valid, close the dialog and refresh instead of
                         // leaving the user on an unusable login screen.
                         if let Some(account) = auth::logged_in_account(&state) {
+                            qr_generation.fetch_add(1, Ordering::Relaxed);
                             update_ui(&weak, move |ui| {
                                 ui.set_logged_in(true);
                                 ui.set_login_open(false);
+                                clear_library_liked(ui);
                                 let initial = initial_for(&account.nickname);
                                 ui.set_account_name(account.nickname.into());
                                 ui.set_account_id(account.user_id.into());
@@ -5144,8 +5984,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             });
                             load_home(&task_runtime, state.clone(), weak.clone(), catalog.clone());
                             load_library(&task_runtime, state.clone(), weak.clone(), catalog);
-                        } else {
-                            update_ui(&weak, move |ui| ui.set_status_text(error.into()));
+                        } else if qr_generation.load(Ordering::Relaxed) == request {
+                            let qr_generation_ui = qr_generation.clone();
+                            update_ui(&weak, move |ui| {
+                                if qr_generation_ui.load(Ordering::Relaxed) == request {
+                                    ui.set_status_text(error.into());
+                                }
+                            });
                         }
                     }
                 }
@@ -5173,6 +6018,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         update_ui(&weak, move |ui| {
                             ui.set_logged_in(true);
                             ui.set_login_open(false);
+                            clear_library_liked(ui);
                             let initial = initial_for(&account.nickname);
                             ui.set_account_name(account.nickname.into());
                             ui.set_account_id(account.user_id.into());
@@ -5215,6 +6061,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let detail_generation = detail_generation.clone();
         let detail_history = detail_history.clone();
         let detail_back_target = detail_back_target.clone();
+        let search_origin = search_origin.clone();
         let player_anim = player_anim.clone();
         ui.on_logout(move || {
             let runtime = runtime.clone();
@@ -5229,11 +6076,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let detail_generation = detail_generation.clone();
             let detail_history = detail_history.clone();
             let detail_back_target = detail_back_target.clone();
+            let search_origin = search_origin.clone();
             let player_anim = player_anim.clone();
             runtime.spawn(async move {
                 player_anim.fetch_add(1, Ordering::Relaxed);
                 let logout_result = auth::logout(&state).await;
                 home_cache::clear();
+                library_cache::clear();
                 clear_detail_cache();
                 let request = generation.fetch_add(1, Ordering::Relaxed) + 1;
                 search_generation.fetch_add(1, Ordering::Relaxed);
@@ -5242,12 +6091,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     *target = None;
                 }
                 let _ = audio.tx.send(AudioCmd::Stop { token: request });
-                if let Ok(mut player) = player.lock() {
-                    player.queue.clear();
-                    player.original_queue.clear();
-                    player.index = 0;
-                    player.current = None;
-                    player.resume_position = 0.0;
+                {
+                    // Keep logout's queue clear + file removal ordered with the
+                    // 5s saver. No await while holding this guard.
+                    let _save_guard = PLAYBACK_SAVE_LOCK
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Ok(mut player) = player.lock() {
+                        player.queue.clear();
+                        player.original_queue.clear();
+                        player.index = 0;
+                        player.current = None;
+                        player.resume_position = 0.0;
+                    }
+                    let _ = fs::remove_file(paths::data_dir().join("last-playback.json"));
                 }
                 if let Ok(mut slot) = current_art().lock() {
                     *slot = None;
@@ -5272,9 +6129,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Ok(mut history) = history_clear.lock() {
                     history.clear();
                 }
-                let _ = fs::remove_file(paths::data_dir().join("last-playback.json"));
-                media::clear();
+                if let Ok(mut stack) = search_origin.lock() {
+                    clear_search_origin(&mut stack);
+                }
                 set_media_playing(false);
+                media::clear();
                 update_ui(&weak, move |ui| {
                     ui.set_logged_in(false);
                     ui.set_login_open(true);
@@ -5294,8 +6153,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ArtistLinkItem,
                     >::new(
                     )))));
-                    ui.set_current_cover_image(Image::default());
-                    ui.set_current_backdrop(Image::default());
+                    reset_current_art(ui);
                     ui.set_lyrics(ModelRc::from(Rc::new(VecModel::from(
                         Vec::<LyricItem>::new(),
                     ))));
@@ -5338,6 +6196,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ui.set_library_playlists_expanded(false);
                     ui.set_library_common_count(8);
                     ui.set_library_playlists_total(0);
+                    clear_library_liked(ui);
+                    ui.set_library_search_text("".into());
+                    ui.set_library_search_empty(false);
                     ui.set_search_text("".into());
                     ui.set_search_query("".into());
                     ui.set_search_lyric_query("".into());
@@ -5391,6 +6252,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         tint: Color::from_rgb_u8(60, 40, 80),
                         pinned: false,
                     });
+                    ui.set_search_has_origin(false);
                     switch_page(ui, "home");
                     ui.set_status_text(
                         if logout_result.is_ok() {
@@ -5428,34 +6290,64 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Ok(mut target) = detail_back_target.lock() {
                 *target = None;
             }
-            if let Some(mut history) = detail_history.lock().ok() {
-                history.clear();
-            }
             let logged_in = weak.upgrade().map(|ui| ui.get_logged_in()).unwrap_or(false);
             if let Some(ui) = weak.upgrade() {
                 let current_page = ui.get_page().to_string();
+                // Keep the detail back stack while search is temporarily
+                // opened above a detail page so returning to that detail can
+                // still walk back through the earlier levels.
+                if !(page == "search" && current_page == "detail") {
+                    if let Some(mut history) = detail_history.lock().ok() {
+                        history.clear();
+                    }
+                }
                 if page == "search" && current_page != "search" {
-                    let detail_kind = if current_page == "detail" {
+                    let on_detail = current_page == "detail";
+                    let detail_kind = if on_detail {
                         ui.get_detail_kind().to_string()
                     } else {
                         String::new()
                     };
-                    let detail_id = if current_page == "detail" {
+                    let detail_id = if on_detail {
                         ui.get_detail_id().to_string()
                     } else {
                         String::new()
                     };
-                    let origin = search_origin_from_page(&current_page, &detail_kind, &detail_id);
-                    let has_origin = origin.is_some();
-                    if let Ok(mut slot) = search_origin.lock() {
-                        *slot = origin;
-                    }
+                    let detail_origin = if on_detail {
+                        ui.get_detail_origin().to_string()
+                    } else {
+                        String::new()
+                    };
+                    let detail_scroll = if on_detail {
+                        ui.get_detail_scroll_y()
+                    } else {
+                        0.0
+                    };
+                    let origin = search_origin_from_page(
+                        &current_page,
+                        &detail_kind,
+                        &detail_id,
+                        &detail_origin,
+                        detail_scroll,
+                    );
+                    let has_origin = if let Ok(mut stack) = search_origin.lock() {
+                        push_search_origin(&mut stack, origin);
+                        !stack.is_empty()
+                    } else {
+                        false
+                    };
                     ui.set_search_has_origin(has_origin);
-                } else if current_page == "search" && page != "search" {
-                    if let Ok(mut slot) = search_origin.lock() {
-                        *slot = None;
+                } else if page != "search" {
+                    if let Ok(mut stack) = search_origin.lock() {
+                        clear_search_origin(&mut stack);
                     }
                     ui.set_search_has_origin(false);
+                } else {
+                    let has_origin = search_origin
+                        .lock()
+                        .map(|stack| !stack.is_empty())
+                        .unwrap_or(false);
+                    ui.set_search_has_origin(has_origin);
                 }
                 // The full player sits above the page area, so a nav action
                 // from the titlebar (search/settings/explore/home) would
@@ -5513,7 +6405,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let catalog = catalog.clone();
         let search_generation = search_generation.clone();
         let detail_generation = detail_generation.clone();
-        let detail_history = detail_history.clone();
         let detail_back_target = detail_back_target.clone();
         ui.on_search(move |keyword, kind| {
             let runtime = runtime.clone();
@@ -5522,14 +6413,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let catalog = catalog.clone();
             let search_generation = search_generation.clone();
             let detail_generation = detail_generation.clone();
-            let detail_history = detail_history.clone();
             let detail_back_target = detail_back_target.clone();
             detail_generation.fetch_add(1, Ordering::Relaxed);
             if let Ok(mut target) = detail_back_target.lock() {
                 *target = None;
-            }
-            if let Ok(mut history) = detail_history.lock() {
-                history.clear();
             }
             let request = search_generation.fetch_add(1, Ordering::Relaxed) + 1;
             let keyword = keyword.to_string();
@@ -5661,12 +6548,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ui.set_status_text("".into());
                             }
                         });
+                        let guard = CoverGuard::Epoch(state.session_epoch());
                         tokio::spawn(load_track_covers(
                             state.clone(),
                             weak.clone(),
                             TrackTarget::Search,
                             song_covers,
                             40,
+                            guard,
                         ));
                         tokio::spawn(load_playlist_covers(
                             state.clone(),
@@ -5674,6 +6563,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             PlaylistTarget::Search,
                             cover_items,
                             24,
+                            guard,
                         ));
                         tokio::spawn(load_cover_refs(
                             state.clone(),
@@ -5741,43 +6631,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
-            let playlists = catalog
+            let (playlists, recent) = catalog
                 .lock()
-                .map(|catalog| catalog.library_playlists.clone())
+                .map(|catalog| {
+                    (
+                        catalog.library_playlists.clone(),
+                        catalog.library_recent.clone(),
+                    )
+                })
                 .unwrap_or_default();
             let ordered = ordered_library_playlists(&playlists);
-            let state_snapshot = playlist_state()
-                .lock()
-                .map(|state| state.clone())
-                .unwrap_or_default();
-            let mut covers = std::collections::HashMap::<String, Image>::new();
-            let current = ui.get_library_playlists();
-            for index in 0..current.row_count() {
-                if let Some(item) = current.row_data(index) {
-                    covers.insert(item.id.to_string(), item.cover.clone());
-                }
-            }
-            let mut items = ordered
-                .iter()
-                .map(|playlist| PlaylistItem {
-                    id: playlist.id.clone().into(),
-                    title: playlist.name.clone().into(),
-                    meta: format!("{} · {} 首", playlist.creator, playlist.track_count).into(),
-                    cover: covers.remove(&playlist.id).unwrap_or_default(),
-                    tint: color_for(&playlist.id),
-                    pinned: playlist_is_pinned(&state_snapshot, &playlist.id),
-                })
-                .collect::<Vec<_>>();
-            if !ui.get_library_playlists_expanded() {
-                let common = playlist_common_count(&ordered).max(0) as usize;
-                items.truncate(common);
-            }
             if let Ok(mut catalog) = catalog.lock() {
                 catalog.library_playlists = ordered.clone();
             }
-            ui.set_library_playlists(ModelRc::from(Rc::new(VecModel::from(items))));
-            ui.set_library_common_count(playlist_common_count(&ordered));
-            ui.set_library_playlists_total(ordered.len() as i32);
+            let covers = CoverImages::new();
+            render_library_models(&ui, &ordered, &recent, None, &covers, false);
             set_status_temp(
                 &ui,
                 if pinned_now {
@@ -5800,6 +6668,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return;
             };
             let query = query.to_string();
+            if ui.get_library_search_text().as_str() != query.as_str() {
+                ui.set_library_search_text(query.clone().into());
+            }
             let (playlists, tracks) = catalog
                 .lock()
                 .map(|catalog| {
@@ -5809,24 +6680,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     )
                 })
                 .unwrap_or_default();
+            let covers = CoverImages::new();
+            render_library_models(&ui, &playlists, &tracks, None, &covers, false);
+            let guard = CoverGuard::Library {
+                epoch: state.session_epoch(),
+                generation: LIBRARY_GENERATION.load(Ordering::Relaxed),
+            };
             if query.trim().is_empty() {
                 let ordered = ordered_library_playlists(&playlists);
-                let expanded = ui.get_library_playlists_expanded();
-                ui.set_library_playlists(ModelRc::from(Rc::new(VecModel::from(
-                    library_visible_playlists(&ordered, expanded),
-                ))));
-                ui.set_library_common_count(playlist_common_count(&ordered));
-                ui.set_library_playlists_total(ordered.len() as i32);
-                ui.set_library_tracks(ModelRc::from(Rc::new(VecModel::from(track_items_for_ui(
-                    &tracks,
-                )))));
-                ui.set_library_search_empty(false);
                 runtime.spawn(load_playlist_covers(
                     state.clone(),
                     weak.clone(),
                     PlaylistTarget::Library,
                     ordered,
                     200,
+                    guard,
                 ));
                 runtime.spawn(load_track_covers(
                     state.clone(),
@@ -5834,28 +6702,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     TrackTarget::LibraryRecent,
                     tracks,
                     80,
+                    guard,
                 ));
                 return;
             }
             let filtered_playlists = filter_library_playlists(&playlists, &query);
             let filtered_tracks = filter_library_tracks(&tracks, &query);
-            ui.set_library_playlists(ModelRc::from(Rc::new(VecModel::from(
-                library_playlist_items(&filtered_playlists),
-            ))));
-            ui.set_library_common_count(filtered_playlists.len() as i32);
-            ui.set_library_playlists_total(filtered_playlists.len() as i32);
-            ui.set_library_tracks(ModelRc::from(Rc::new(VecModel::from(track_items_for_ui(
-                &filtered_tracks,
-            )))));
-            ui.set_library_search_empty(
-                filtered_playlists.is_empty() && filtered_tracks.is_empty(),
-            );
             runtime.spawn(load_playlist_covers(
                 state.clone(),
                 weak.clone(),
                 PlaylistTarget::Library,
                 filtered_playlists,
                 200,
+                guard,
             ));
             runtime.spawn(load_track_covers(
                 state.clone(),
@@ -5863,6 +6722,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 TrackTarget::LibraryRecent,
                 filtered_tracks,
                 80,
+                guard,
             ));
         });
     }
@@ -5878,23 +6738,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let expanded = !ui.get_library_playlists_expanded();
             ui.set_library_playlists_expanded(expanded);
-            let playlists = catalog
+            let (playlists, recent) = catalog
                 .lock()
-                .map(|catalog| catalog.library_playlists.clone())
+                .map(|catalog| {
+                    (
+                        catalog.library_playlists.clone(),
+                        catalog.library_recent.clone(),
+                    )
+                })
                 .unwrap_or_default();
             let ordered = ordered_library_playlists(&playlists);
-            ui.set_library_playlists(ModelRc::from(Rc::new(VecModel::from(
-                library_visible_playlists(&ordered, expanded),
-            ))));
-            ui.set_library_common_count(playlist_common_count(&ordered));
-            ui.set_library_playlists_total(ordered.len() as i32);
+            let covers = CoverImages::new();
+            render_library_models(&ui, &ordered, &recent, None, &covers, false);
             if expanded {
+                let guard = CoverGuard::Library {
+                    epoch: state.session_epoch(),
+                    generation: LIBRARY_GENERATION.load(Ordering::Relaxed),
+                };
                 runtime.spawn(load_playlist_covers(
                     state.clone(),
                     weak.clone(),
                     PlaylistTarget::Library,
                     ordered,
                     200,
+                    guard,
                 ));
             }
         });
@@ -5926,7 +6793,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 save_playlist_state(&usage);
             }
             let target_kind = "playlist".to_string();
+            let initial_page = weak
+                .upgrade()
+                .map(|ui| ui.get_page().to_string())
+                .unwrap_or_default();
             let current = weak.upgrade().and_then(|ui| capture_detail_entry(&ui));
+            let current = detail_entry_for_history(current, &target_kind, &id);
             let back = weak.upgrade().and_then(|ui| {
                 let back = take_back_target(&detail_back_target, &target_kind, &id);
                 if let Some(back) = &back {
@@ -5974,6 +6846,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let cached = cached_detail(&target_kind, &id);
             let committed = cached.is_some();
             if let (Some(ui), Some(entry)) = (weak.upgrade(), cached.as_ref()) {
+                sync_catalog_detail(&catalog, &entry.tracks);
                 apply_detail_header(
                     &ui,
                     entry,
@@ -5982,6 +6855,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ui.set_detail_origin(origin.clone().into());
                 commit_detail_navigation(&detail_history, current.clone(), back.as_ref());
             }
+            let request_kind = target_kind.clone();
+            let request_id = id.clone();
             let request = detail_generation.fetch_add(1, Ordering::Relaxed) + 1;
             runtime.spawn(async move {
                 match netease::playlist_detail(&state, id.clone()).await {
@@ -5989,9 +6864,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if detail_generation.load(Ordering::Relaxed) != request {
                             return;
                         }
-                        if let Ok(mut catalog) = catalog.lock() {
-                            catalog.detail = playlist.tracks.clone();
-                        }
+                        let catalog_for_ui = catalog.clone();
                         let track_covers = playlist.tracks.clone();
                         let title = playlist.name.clone();
                         let meta = format!("{} · {} 首", playlist.creator, playlist.track_count);
@@ -6017,7 +6890,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         cache_detail(&entry);
                         let restore_scroll = back.as_ref().map(|entry| entry.scroll).unwrap_or(0.0);
                         let origin_for_ui = origin.clone();
+                        let generation_for_ui = detail_generation.clone();
+                        let kind_for_ui = request_kind.clone();
+                        let id_for_ui = request_id.clone();
+                        let initial_page_for_ui = initial_page.clone();
                         update_ui(&weak, move |ui| {
+                            if !detail_response_allowed(
+                                generation_for_ui.load(Ordering::Relaxed),
+                                request,
+                                ui.get_page().as_str(),
+                                ui.get_detail_kind().as_str(),
+                                ui.get_detail_id().as_str(),
+                                &kind_for_ui,
+                                &id_for_ui,
+                                current.as_ref(),
+                                &initial_page_for_ui,
+                            ) {
+                                return;
+                            }
+                            sync_catalog_detail(&catalog_for_ui, &entry.tracks);
                             if !committed {
                                 commit_detail_navigation(
                                     &detail_history,
@@ -6034,6 +6925,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             TrackTarget::Detail,
                             track_covers,
                             200,
+                            CoverGuard::Epoch(state.session_epoch()),
                         ));
                         if !cover_endpoint.is_empty() {
                             let cover_state = state.clone();
@@ -6086,8 +6978,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if detail_generation.load(Ordering::Relaxed) != request {
                             return;
                         }
+                        let generation_for_ui = detail_generation.clone();
+                        let kind_for_ui = request_kind.clone();
+                        let id_for_ui = request_id.clone();
+                        let current_for_ui = current.clone();
+                        let initial_page_for_ui = initial_page.clone();
                         update_ui(&weak, move |ui| {
-                            ui.set_detail_load_failed(true);
+                            if !detail_response_allowed(
+                                generation_for_ui.load(Ordering::Relaxed),
+                                request,
+                                ui.get_page().as_str(),
+                                ui.get_detail_kind().as_str(),
+                                ui.get_detail_id().as_str(),
+                                &kind_for_ui,
+                                &id_for_ui,
+                                current_for_ui.as_ref(),
+                                &initial_page_for_ui,
+                            ) {
+                                return;
+                            }
+                            if ui.get_page().as_str() == "detail"
+                                && ui.get_detail_kind().as_str() == kind_for_ui.as_str()
+                                && ui.get_detail_id().as_str() == id_for_ui.as_str()
+                            {
+                                ui.set_detail_load_failed(true);
+                            }
                             ui.set_status_text(error.into());
                         });
                     }
@@ -6118,7 +7033,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let last_detail_target = last_detail_target.clone();
             let id = id.to_string();
             let target_kind = "artist".to_string();
+            let initial_page = weak
+                .upgrade()
+                .map(|ui| ui.get_page().to_string())
+                .unwrap_or_default();
             let current = weak.upgrade().and_then(|ui| capture_detail_entry(&ui));
+            let current = detail_entry_for_history(current, &target_kind, &id);
             let back = weak.upgrade().and_then(|ui| {
                 let back = take_back_target(&detail_back_target, &target_kind, &id);
                 if let Some(back) = &back {
@@ -6166,6 +7086,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let cached = cached_detail(&target_kind, &id);
             let committed = cached.is_some();
             if let (Some(ui), Some(entry)) = (weak.upgrade(), cached.as_ref()) {
+                sync_catalog_detail(&catalog, &entry.tracks);
                 apply_detail_header(
                     &ui,
                     entry,
@@ -6174,6 +7095,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ui.set_detail_origin(origin.clone().into());
                 commit_detail_navigation(&detail_history, current.clone(), back.as_ref());
             }
+            let request_kind = target_kind.clone();
+            let request_id = id.clone();
             let request = detail_generation.fetch_add(1, Ordering::Relaxed) + 1;
             runtime.spawn(async move {
                 match netease::artist_page(&state, id.clone()).await {
@@ -6181,10 +7104,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if detail_generation.load(Ordering::Relaxed) != request {
                             return;
                         }
+                        let catalog_for_ui = catalog.clone();
                         let album_error = data.album_error.clone();
-                        if let Ok(mut catalog) = catalog.lock() {
-                            catalog.detail = data.songs.clone();
-                        }
                         let songs = data.songs.clone();
                         let albums = data.albums.clone();
                         let artist = data.artist.clone();
@@ -6227,7 +7148,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         cache_detail(&entry);
                         let restore_scroll = back.as_ref().map(|entry| entry.scroll).unwrap_or(0.0);
                         let origin_for_ui = origin.clone();
+                        let generation_for_ui = detail_generation.clone();
+                        let kind_for_ui = request_kind.clone();
+                        let id_for_ui = request_id.clone();
+                        let initial_page_for_ui = initial_page.clone();
                         update_ui(&weak, move |ui| {
+                            if !detail_response_allowed(
+                                generation_for_ui.load(Ordering::Relaxed),
+                                request,
+                                ui.get_page().as_str(),
+                                ui.get_detail_kind().as_str(),
+                                ui.get_detail_id().as_str(),
+                                &kind_for_ui,
+                                &id_for_ui,
+                                current.as_ref(),
+                                &initial_page_for_ui,
+                            ) {
+                                return;
+                            }
+                            sync_catalog_detail(&catalog_for_ui, &entry.tracks);
                             if !committed {
                                 commit_detail_navigation(
                                     &detail_history,
@@ -6251,6 +7190,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             TrackTarget::Detail,
                             songs_for_ui,
                             200,
+                            CoverGuard::Epoch(state.session_epoch()),
                         ));
                         tokio::spawn(load_cover_refs(
                             state.clone(),
@@ -6311,8 +7251,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if detail_generation.load(Ordering::Relaxed) != request {
                             return;
                         }
+                        let generation_for_ui = detail_generation.clone();
+                        let kind_for_ui = request_kind.clone();
+                        let id_for_ui = request_id.clone();
+                        let current_for_ui = current.clone();
+                        let initial_page_for_ui = initial_page.clone();
                         update_ui(&weak, move |ui| {
-                            ui.set_detail_load_failed(true);
+                            if !detail_response_allowed(
+                                generation_for_ui.load(Ordering::Relaxed),
+                                request,
+                                ui.get_page().as_str(),
+                                ui.get_detail_kind().as_str(),
+                                ui.get_detail_id().as_str(),
+                                &kind_for_ui,
+                                &id_for_ui,
+                                current_for_ui.as_ref(),
+                                &initial_page_for_ui,
+                            ) {
+                                return;
+                            }
+                            if ui.get_page().as_str() == "detail"
+                                && ui.get_detail_kind().as_str() == kind_for_ui.as_str()
+                                && ui.get_detail_id().as_str() == id_for_ui.as_str()
+                            {
+                                ui.set_detail_load_failed(true);
+                            }
                             ui.set_status_text(error.into());
                         });
                     }
@@ -6343,7 +7306,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let last_detail_target = last_detail_target.clone();
             let id = id.to_string();
             let target_kind = "album".to_string();
+            let initial_page = weak
+                .upgrade()
+                .map(|ui| ui.get_page().to_string())
+                .unwrap_or_default();
             let current = weak.upgrade().and_then(|ui| capture_detail_entry(&ui));
+            let current = detail_entry_for_history(current, &target_kind, &id);
             let back = weak.upgrade().and_then(|ui| {
                 let back = take_back_target(&detail_back_target, &target_kind, &id);
                 if let Some(back) = &back {
@@ -6391,6 +7359,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let cached = cached_detail(&target_kind, &id);
             let committed = cached.is_some();
             if let (Some(ui), Some(entry)) = (weak.upgrade(), cached.as_ref()) {
+                sync_catalog_detail(&catalog, &entry.tracks);
                 apply_detail_header(
                     &ui,
                     entry,
@@ -6399,6 +7368,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ui.set_detail_origin(origin.clone().into());
                 commit_detail_navigation(&detail_history, current.clone(), back.as_ref());
             }
+            let request_kind = target_kind.clone();
+            let request_id = id.clone();
             let request = detail_generation.fetch_add(1, Ordering::Relaxed) + 1;
             runtime.spawn(async move {
                 match netease::album_page(id.clone()).await {
@@ -6406,9 +7377,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if detail_generation.load(Ordering::Relaxed) != request {
                             return;
                         }
-                        if let Ok(mut catalog) = catalog.lock() {
-                            catalog.detail = data.songs.clone();
-                        }
+                        let catalog_for_ui = catalog.clone();
                         let songs = data.songs.clone();
                         let album = data.album.clone();
                         let title = album.name.clone();
@@ -6447,7 +7416,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         cache_detail(&entry);
                         let restore_scroll = back.as_ref().map(|entry| entry.scroll).unwrap_or(0.0);
                         let origin_for_ui = origin.clone();
+                        let generation_for_ui = detail_generation.clone();
+                        let kind_for_ui = request_kind.clone();
+                        let id_for_ui = request_id.clone();
+                        let initial_page_for_ui = initial_page.clone();
                         update_ui(&weak, move |ui| {
+                            if !detail_response_allowed(
+                                generation_for_ui.load(Ordering::Relaxed),
+                                request,
+                                ui.get_page().as_str(),
+                                ui.get_detail_kind().as_str(),
+                                ui.get_detail_id().as_str(),
+                                &kind_for_ui,
+                                &id_for_ui,
+                                current.as_ref(),
+                                &initial_page_for_ui,
+                            ) {
+                                return;
+                            }
+                            sync_catalog_detail(&catalog_for_ui, &entry.tracks);
                             if !committed {
                                 commit_detail_navigation(
                                     &detail_history,
@@ -6464,6 +7451,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             TrackTarget::Detail,
                             songs_for_ui,
                             200,
+                            CoverGuard::Epoch(state.session_epoch()),
                         ));
                         if !cover_endpoint.is_empty() {
                             let cover_state = state.clone();
@@ -6516,8 +7504,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if detail_generation.load(Ordering::Relaxed) != request {
                             return;
                         }
+                        let generation_for_ui = detail_generation.clone();
+                        let kind_for_ui = request_kind.clone();
+                        let id_for_ui = request_id.clone();
+                        let current_for_ui = current.clone();
+                        let initial_page_for_ui = initial_page.clone();
                         update_ui(&weak, move |ui| {
-                            ui.set_detail_load_failed(true);
+                            if !detail_response_allowed(
+                                generation_for_ui.load(Ordering::Relaxed),
+                                request,
+                                ui.get_page().as_str(),
+                                ui.get_detail_kind().as_str(),
+                                ui.get_detail_id().as_str(),
+                                &kind_for_ui,
+                                &id_for_ui,
+                                current_for_ui.as_ref(),
+                                &initial_page_for_ui,
+                            ) {
+                                return;
+                            }
+                            if ui.get_page().as_str() == "detail"
+                                && ui.get_detail_kind().as_str() == kind_for_ui.as_str()
+                                && ui.get_detail_id().as_str() == id_for_ui.as_str()
+                            {
+                                ui.set_detail_load_failed(true);
+                            }
                             ui.set_status_text(error.into());
                         });
                     }
@@ -6528,39 +7539,69 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     {
         let weak = weak.clone();
+        let detail_back_target = detail_back_target.clone();
         let search_origin = search_origin.clone();
         ui.on_back_search(move || {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
-            let origin = search_origin.lock().ok().and_then(|mut slot| slot.take());
+            let origin = search_origin
+                .lock()
+                .ok()
+                .and_then(|mut stack| take_search_origin(&mut stack));
             match search_back_action(origin.as_ref()) {
                 SearchBackAction::Detail { kind, id } => {
-                    // Keep the origin while the detail page is on screen so
-                    // detail -> search -> back can still return to the page
-                    // that originally opened search.
-                    if let Ok(mut slot) = search_origin.lock() {
-                        *slot = origin;
+                    if !matches!(kind.as_str(), "playlist" | "artist" | "album") {
+                        if let Ok(mut stack) = search_origin.lock() {
+                            clear_search_origin(&mut stack);
+                        }
+                        if let Ok(mut target) = detail_back_target.lock() {
+                            *target = None;
+                        }
+                        ui.set_search_has_origin(false);
+                        ui.invoke_nav("home".into());
+                        return;
                     }
-                    ui.set_search_has_origin(true);
+                    let Some(entry) = origin.as_ref().and_then(search_origin_detail_entry) else {
+                        if let Ok(mut stack) = search_origin.lock() {
+                            clear_search_origin(&mut stack);
+                        }
+                        if let Ok(mut target) = detail_back_target.lock() {
+                            *target = None;
+                        }
+                        ui.set_search_has_origin(false);
+                        ui.invoke_nav("home".into());
+                        return;
+                    };
+                    // Restore the saved detail as a back target so the open
+                    // handler uses its original origin and scroll instead of
+                    // treating the search page as the detail origin.
+                    if let Ok(mut target) = detail_back_target.lock() {
+                        *target = Some(entry);
+                    }
+                    let has_origin = search_origin
+                        .lock()
+                        .map(|stack| !stack.is_empty())
+                        .unwrap_or(false);
+                    ui.set_search_has_origin(has_origin);
                     match kind.as_str() {
                         "playlist" => ui.invoke_open_playlist(id.into()),
                         "artist" => ui.invoke_open_artist(id.into()),
                         "album" => ui.invoke_open_album(id.into()),
-                        _ => {
-                            ui.set_search_has_origin(false);
-                            if let Ok(mut slot) = search_origin.lock() {
-                                *slot = None;
-                            }
-                            ui.invoke_nav("home".into());
-                        }
+                        _ => {}
                     }
                 }
                 SearchBackAction::Page(page) => {
+                    if let Ok(mut stack) = search_origin.lock() {
+                        clear_search_origin(&mut stack);
+                    }
                     ui.set_search_has_origin(false);
                     ui.invoke_nav(page.into());
                 }
                 SearchBackAction::Home => {
+                    if let Ok(mut stack) = search_origin.lock() {
+                        clear_search_origin(&mut stack);
+                    }
                     ui.set_search_has_origin(false);
                     ui.invoke_nav("home".into());
                 }
@@ -6574,7 +7615,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = weak.clone();
         let catalog = catalog.clone();
         let detail_history = detail_history.clone();
+        let detail_generation = detail_generation.clone();
         let detail_back_target = detail_back_target.clone();
+        let last_detail_target = last_detail_target.clone();
+        let search_origin = search_origin.clone();
         let mut last_back = Instant::now() - Duration::from_secs(1);
         ui.on_back_detail(move || {
             let Some(ui) = weak.upgrade() else {
@@ -6610,19 +7654,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 return;
             }
+            // Leaving the detail page cancels any in-flight refresh/failure
+            // response so it can no longer switch the page back to detail.
+            detail_generation.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut target) = detail_back_target.lock() {
+                *target = None;
+            }
+            if let Ok(mut target) = last_detail_target.lock() {
+                *target = None;
+            }
             if kind == "artist" || kind == "album" {
                 let origin = ui.get_detail_origin().to_string();
                 ui.set_detail_kind("".into());
-                switch_page(&ui, if origin.is_empty() { "search" } else { &origin });
+                let target_page = if origin.is_empty() {
+                    "search"
+                } else {
+                    origin.as_str()
+                };
+                sync_search_origin_for_page(&ui, &search_origin, target_page);
+                switch_page(&ui, target_page);
             } else if kind == "playlist" {
                 let origin = ui.get_detail_origin().to_string();
                 ui.set_detail_kind("".into());
-                switch_page(&ui, if origin.is_empty() { "home" } else { &origin });
-                if origin == "library" {
+                let target_page = if origin.is_empty() {
+                    "home"
+                } else {
+                    origin.as_str()
+                };
+                sync_search_origin_for_page(&ui, &search_origin, target_page);
+                switch_page(&ui, target_page);
+                if target_page == "library" {
                     load_library(&runtime, state.clone(), weak.clone(), catalog.clone());
                 }
             } else {
                 ui.set_detail_kind("".into());
+                sync_search_origin_for_page(&ui, &search_origin, "home");
                 switch_page(&ui, "home");
             }
         });
@@ -6631,7 +7697,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let weak = weak.clone();
         let last_detail_target = last_detail_target.clone();
-        let detail_history = detail_history.clone();
         let detail_back_target = detail_back_target.clone();
         ui.on_retry_detail(move || {
             let Some(ui) = weak.upgrade() else {
@@ -6644,13 +7709,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             else {
                 return;
             };
-            let back = detail_history
-                .lock()
-                .ok()
-                .and_then(|history| history.last().cloned())
-                .filter(|entry| entry.kind == kind && entry.id == id);
+            // Retrying refreshes the current detail; it must not pop or push a
+            // synthetic history level. The open handler keeps the existing
+            // history because the captured current entry matches the target.
             if let Ok(mut target) = detail_back_target.lock() {
-                *target = back;
+                *target = None;
             }
             ui.set_detail_load_failed(false);
             match kind.as_str() {
@@ -6736,6 +7799,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 TrackTarget::Detail,
                 tracks,
                 200,
+                CoverGuard::Epoch(state.session_epoch()),
             ));
             if let Some(track) = first {
                 let cover_endpoint = cover_url(&track.cover_url, 500);
@@ -7054,6 +8118,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     TrackTarget::Queue,
                     tracks,
                     40,
+                    CoverGuard::Epoch(state.session_epoch()),
                 ));
             }
         });
@@ -8123,6 +9188,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let request = player_anim.fetch_add(1, Ordering::Relaxed) + 1;
                 if ui.get_lyrics_mode() {
                     ui.set_player_open(false);
+                    // This path bumps player_anim and thereby cancels the
+                    // open-player settle timer; clear the flying cover layer
+                    // here or it stays stacked on the dock forever.
+                    ui.set_cover_flying(false);
                     let handle = ui.as_weak();
                     let anim = player_anim.clone();
                     Timer::single_shot(Duration::from_millis(240), move || {
@@ -8244,7 +9313,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // A snapshot from a previous generation must never drive the new
             // track's UI. `u64::MAX` is the permanent audio-output error.
             if snapshot.token != current_token && snapshot.token != u64::MAX {
+                // Recovery after a startup output failure resets the snapshot
+                // to token 0 / error None; clear its message even if a newer
+                // request already claimed the current generation.
+                if snapshot.token == 0 && snapshot.error.is_none() {
+                    if let Some(previous_error) = last_audio_error.take() {
+                        if ui.get_status_text().as_str() == previous_error.as_str() {
+                            ui.set_status_text("".into());
+                        }
+                    }
+                } else {
+                    // A new request is loading; forget the previous error so
+                    // an identical error on the new track is shown again.
+                    last_audio_error = None;
+                }
                 return;
+            }
+            if snapshot.loaded && snapshot.token == current_token {
+                // A seek/resume point saved while the track was still loading
+                // has now been applied; clear it so a later replay or quality
+                // switch cannot reuse the stale value.
+                if let Ok(mut player) = player.lock() {
+                    player.resume_position = 0.0;
+                }
             }
             let seeking = ui.get_seeking();
             let now = Instant::now();
@@ -8280,7 +9371,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .ok()
                     .and_then(|mut player| take_pending_report(&mut *player, current_token));
                 if let Some(report) = report {
+                    let report_epoch = state.session_epoch();
+                    let report_account = state.account().map(|account| account.user_id);
+                    let report_cookies = crate::libnetease::cookie_header();
+                    if report_cookies.trim().is_empty()
+                        || !cookie_policy::has_auth_cookie(&report_cookies)
                     {
+                        logger::log(
+                            "debug",
+                            "play",
+                            &format!(
+                                "skip report without auth cookies id={} source={} instance={}",
+                                report.track_id, report.source_id, report.instance
+                            ),
+                        );
+                    } else {
                         let report_state = state.clone();
                         runtime.spawn(async move {
                             let mut last_error = String::new();
@@ -8288,8 +9393,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 if delay > 0 {
                                     tokio::time::sleep(Duration::from_millis(delay)).await;
                                 }
-                                match netease::report_play_start(
+                                let current_epoch = report_state.session_epoch();
+                                let current_account = report_state.account();
+                                let expired = auth::session_expired();
+                                let target_matches = report_target_matches(
+                                    report_epoch,
+                                    current_epoch,
+                                    report_account.as_deref(),
+                                    current_account.as_ref().map(|a| a.user_id.as_str()),
+                                    expired,
+                                );
+                                if !target_matches {
+                                    let reason = if expired {
+                                        "session expired"
+                                    } else if current_epoch != report_epoch {
+                                        "session epoch changed"
+                                    } else {
+                                        "account changed"
+                                    };
+                                    logger::log(
+                                        "info",
+                                        "play",
+                                        &format!(
+                                            "report abandoned id={} source={} instance={} reason={reason}",
+                                            report.track_id, report.source_id, report.instance
+                                        ),
+                                    );
+                                    return;
+                                }
+                                match netease::report_play_start_with_cookies(
                                     &report_state,
+                                    &report_cookies,
                                     report.track_id.clone(),
                                     report.source_id.clone(),
                                 )
@@ -8386,7 +9520,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ui.set_playing(false);
                 return;
             }
-            last_audio_error = None;
+            if let Some(previous_error) = last_audio_error.take() {
+                if ui.get_status_text().as_str() == previous_error.as_str() {
+                    ui.set_status_text("".into());
+                }
+            }
             let seek_error = audio
                 .snapshot
                 .lock()
@@ -8596,19 +9734,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        commit_detail_navigation, cover_endpoint_variants, cover_url, detail_share_url,
-        filter_library_playlists, filter_library_tracks, home_cover_endpoints,
-        home_preload_endpoints, lyric_cover_endpoint, lyric_index_at, lyric_is_long,
-        lyric_item_for_ui, lyric_result_items_for_ui, manual_next_index, manual_prev_index,
-        natural_next_index, playlist_cover_size, playlist_id_from_input, playlist_items_for_ui,
-        playlist_items_with_covers, qr_countdown_text, qr_poll_should_continue, qr_retry_delay,
-        quality_label, search_back_action, search_entry_action, search_origin_from_page,
-        set_queue_source, take_back_target, take_pending_report, CoverImages, DetailEntry,
-        PlayMode, PlayReport, Player, PlaylistTarget, SearchBackAction, SearchEntryAction,
-        SearchOrigin,
+        build_library_view, clear_search_origin, commit_detail_navigation, cover_endpoint_variants,
+        cover_url, detail_entry_for_history, detail_header_presentation, detail_response_allowed,
+        detail_share_url, empty_library_liked_item, filter_library_playlists,
+        filter_library_tracks, home_cover_endpoints, home_preload_endpoints, lyric_cover_endpoint,
+        lyric_index_at, lyric_is_long, lyric_item_for_ui, lyric_result_items_for_ui,
+        manual_next_index, manual_prev_index, merge_recent, natural_next_index,
+        natural_next_is_local_replay, playlist_cover_size, playlist_id_from_input,
+        playlist_items_for_ui, playlist_items_with_covers, prev_should_restart, push_search_origin,
+        qr_countdown_text, qr_poll_decision, qr_poll_should_continue, qr_retry_delay,
+        quality_label, report_target_matches, search_back_action, search_entry_action,
+        search_origin_detail_entry, search_origin_from_page, send_audio_load, set_queue_source,
+        sync_catalog_detail, take_back_target, take_pending_report, take_search_origin, AudioCmd,
+        Catalog, CoverImages, DetailEntry, PlayMode, PlayReport, Player, PlaylistTarget,
+        QrPollDecision, SearchBackAction, SearchEntryAction, SearchOrigin,
     };
-    use crate::netease::{HomeFeed, LyricLine, LyricSearchDto, PlaylistDto, TrackDto};
+    use crate::netease::{ArtistRef, HomeFeed, LyricLine, LyricSearchDto, PlaylistDto, TrackDto};
     use slint::{Rgba8Pixel, SharedPixelBuffer};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
     fn lyric(time: f64, text: &str) -> LyricLine {
@@ -8767,14 +9910,14 @@ mod tests {
             "explore",
             "settings",
         ] {
-            let origin = search_origin_from_page(page, "", "").unwrap();
+            let origin = search_origin_from_page(page, "", "", "", 0.0).unwrap();
             assert_eq!(origin.page, page);
             assert_eq!(
                 search_back_action(Some(&origin)),
                 SearchBackAction::Page(page.to_string())
             );
         }
-        assert_eq!(search_origin_from_page("search", "", ""), None);
+        assert_eq!(search_origin_from_page("search", "", "", "", 0.0), None);
         assert_eq!(search_back_action(None), SearchBackAction::Home);
     }
 
@@ -8784,6 +9927,8 @@ mod tests {
             page: "detail".into(),
             detail_kind: "playlist".into(),
             detail_id: "42".into(),
+            detail_origin: "library".into(),
+            detail_scroll: 96.0,
         };
         assert_eq!(
             search_back_action(Some(&playlist)),
@@ -8792,12 +9937,78 @@ mod tests {
                 id: "42".to_string(),
             }
         );
+        let restored = search_origin_detail_entry(&playlist).unwrap();
+        assert_eq!(restored.origin, "library");
+        assert_eq!(restored.scroll, 96.0);
         let daily = SearchOrigin {
             page: "detail".into(),
             detail_kind: "daily".into(),
             detail_id: "daily".into(),
+            detail_origin: "home".into(),
+            detail_scroll: 0.0,
         };
         assert_eq!(search_back_action(Some(&daily)), SearchBackAction::Home);
+        assert!(search_origin_detail_entry(&daily).is_none());
+    }
+
+    #[test]
+    fn search_origin_stack_restores_nested_details_in_order() {
+        let mut stack = Vec::new();
+        let outer = search_origin_from_page("detail", "playlist", "10", "library", 320.0).unwrap();
+        assert_eq!(outer.detail_origin, "library");
+        assert_eq!(outer.detail_scroll, 320.0);
+        push_search_origin(&mut stack, Some(outer));
+
+        let inner = search_origin_from_page("detail", "artist", "20", "search", 88.5).unwrap();
+        push_search_origin(&mut stack, Some(inner));
+        assert_eq!(stack.len(), 2);
+
+        let top = take_search_origin(&mut stack).unwrap();
+        assert_eq!(
+            search_back_action(Some(&top)),
+            SearchBackAction::Detail {
+                kind: "artist".to_string(),
+                id: "20".to_string(),
+            }
+        );
+        let restored = search_origin_detail_entry(&top).unwrap();
+        assert_eq!(restored.kind, "artist");
+        assert_eq!(restored.id, "20");
+        assert_eq!(restored.origin, "search");
+        assert_eq!(restored.scroll, 88.5);
+
+        let below = take_search_origin(&mut stack).unwrap();
+        assert_eq!(
+            search_back_action(Some(&below)),
+            SearchBackAction::Detail {
+                kind: "playlist".to_string(),
+                id: "10".to_string(),
+            }
+        );
+        let restored = search_origin_detail_entry(&below).unwrap();
+        assert_eq!(restored.kind, "playlist");
+        assert_eq!(restored.id, "10");
+        assert_eq!(restored.origin, "library");
+        assert_eq!(restored.scroll, 320.0);
+        assert!(take_search_origin(&mut stack).is_none());
+        assert_eq!(search_back_action(None), SearchBackAction::Home);
+    }
+
+    #[test]
+    fn search_origin_page_and_home_paths_clear_the_stack() {
+        let mut stack = Vec::new();
+        push_search_origin(&mut stack, search_origin_from_page("home", "", "", "", 0.0));
+        assert_eq!(stack.len(), 1);
+        clear_search_origin(&mut stack);
+        assert!(stack.is_empty());
+        assert_eq!(search_back_action(stack.last()), SearchBackAction::Home);
+
+        push_search_origin(
+            &mut stack,
+            search_origin_from_page("library", "", "", "", 0.0),
+        );
+        push_search_origin(&mut stack, None);
+        assert!(stack.is_empty());
     }
 
     #[test]
@@ -8810,6 +10021,49 @@ mod tests {
         assert_eq!(natural_next_index(4, 1, PlayMode::Sequential), None);
         assert_eq!(natural_next_index(4, 1, PlayMode::Loop), Some(0));
         assert_eq!(natural_next_index(4, 0, PlayMode::Single), None);
+    }
+
+    #[test]
+    fn natural_single_track_repeat_uses_the_local_cache() {
+        assert!(natural_next_is_local_replay(4, 5, PlayMode::Single));
+        assert!(natural_next_is_local_replay(0, 1, PlayMode::Loop));
+        assert!(natural_next_is_local_replay(0, 1, PlayMode::Shuffle));
+        assert!(!natural_next_is_local_replay(4, 5, PlayMode::Loop));
+        assert!(!natural_next_is_local_replay(4, 5, PlayMode::Shuffle));
+        assert!(!natural_next_is_local_replay(3, 5, PlayMode::Sequential));
+        assert!(!natural_next_is_local_replay(4, 5, PlayMode::Sequential));
+        assert!(!natural_next_is_local_replay(0, 0, PlayMode::Single));
+    }
+
+    #[test]
+    fn previous_button_restarts_only_past_three_loaded_seconds() {
+        assert!(!prev_should_restart(None));
+        assert!(!prev_should_restart(Some(0.0)));
+        assert!(!prev_should_restart(Some(3.0)));
+        assert!(prev_should_restart(Some(3.1)));
+        assert!(prev_should_restart(Some(120.0)));
+        assert!(!prev_should_restart(Some(f32::NAN)));
+        assert!(!prev_should_restart(Some(f32::INFINITY)));
+    }
+
+    #[tokio::test]
+    async fn failed_audio_load_send_removes_the_downloaded_cache_file() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "decro-audio-load-send-failure-{}-{unique}.audio",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"decro test audio").expect("create temp audio file");
+        let (tx, rx) = std::sync::mpsc::channel::<AudioCmd>();
+        drop(rx);
+        let result = send_audio_load(tx, path.clone(), 0.0, 1, true).await;
+        assert_eq!(result, Err("音频播放器未启动".to_string()));
+        assert!(!path.exists(), "failed Load send must remove cached audio");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -9004,6 +10258,77 @@ mod tests {
     }
 
     #[test]
+    fn library_view_blank_query_shows_full_browse_model() {
+        let playlists = vec![
+            test_playlist("test-view-1", "Road Trip", "Alice"),
+            test_playlist("test-view-2", "Night Drive", "Bob"),
+        ];
+        let tracks = vec![test_track("test-view-track-1", "晴天", "周杰伦")];
+        let view = build_library_view(&playlists, &tracks, "   ", true);
+        assert!(!view.search_active);
+        assert!(!view.search_empty);
+        assert_eq!(view.total, 2);
+        assert_eq!(view.common_count, 8);
+        assert_eq!(view.playlists.len(), 2);
+        assert_eq!(view.tracks.len(), 1);
+        assert_eq!(view.tracks[0].id, "test-view-track-1");
+    }
+
+    #[test]
+    fn library_view_search_filters_sections_and_reports_empty() {
+        let playlists = vec![
+            test_playlist("test-filter-1", "Road Trip", "Alice"),
+            test_playlist("test-filter-2", "Night Drive", "Bob"),
+        ];
+        let tracks = vec![
+            test_track("test-filter-track-1", "晴天", "周杰伦"),
+            test_track("test-filter-track-2", "Yellow", "Coldplay"),
+        ];
+        let by_playlist = build_library_view(&playlists, &tracks, "road", false);
+        assert!(by_playlist.search_active);
+        assert!(!by_playlist.search_empty);
+        assert_eq!(by_playlist.total, 1);
+        assert_eq!(by_playlist.common_count, 1);
+        assert_eq!(by_playlist.playlists.len(), 1);
+        assert_eq!(by_playlist.playlists[0].id, "test-filter-1");
+        assert!(by_playlist.tracks.is_empty());
+
+        let by_track = build_library_view(&playlists, &tracks, "coldplay", false);
+        assert!(by_track.search_active);
+        assert!(!by_track.search_empty);
+        assert_eq!(by_track.total, 0);
+        assert_eq!(by_track.common_count, 0);
+        assert!(by_track.playlists.is_empty());
+        assert_eq!(by_track.tracks.len(), 1);
+        assert_eq!(by_track.tracks[0].id, "test-filter-track-2");
+
+        let missing = build_library_view(&playlists, &tracks, "missing", false);
+        assert!(missing.search_active);
+        assert!(missing.search_empty);
+        assert_eq!(missing.total, 0);
+        assert!(missing.playlists.is_empty());
+        assert!(missing.tracks.is_empty());
+    }
+
+    #[test]
+    fn merge_recent_prefers_latest_local_tracks_in_order() {
+        let local = vec![
+            test_track("new", "New", "Artist"),
+            test_track("old", "Old", "Artist"),
+        ];
+        let remote = vec![
+            test_track("old", "Old", "Artist"),
+            test_track("remote", "Remote", "Artist"),
+        ];
+        let merged = merge_recent(&local, &remote);
+        let ids = merged
+            .iter()
+            .map(|track| track.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec!["new", "old", "remote"]);
+    }
+
+    #[test]
     fn detail_navigation_pushes_current_and_pops_on_back() {
         let history = Arc::new(Mutex::new(Vec::<DetailEntry>::new()));
         let current = DetailEntry {
@@ -9016,6 +10341,149 @@ mod tests {
         assert_eq!(history.lock().unwrap().len(), 1);
         commit_detail_navigation(&history, None, Some(&current));
         assert!(history.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn detail_navigation_skips_duplicate_current_target() {
+        let history = Arc::new(Mutex::new(Vec::<DetailEntry>::new()));
+        let first = DetailEntry {
+            kind: "playlist".to_string(),
+            id: "1".to_string(),
+            origin: "library".to_string(),
+            scroll: 12.0,
+        };
+        commit_detail_navigation(&history, Some(first), None);
+
+        // Retrying/refreshing the detail already on screen must not push a
+        // duplicate history level.
+        let displayed = DetailEntry {
+            kind: "playlist".to_string(),
+            id: "2".to_string(),
+            origin: "library".to_string(),
+            scroll: 40.0,
+        };
+        let same = detail_entry_for_history(Some(displayed.clone()), "playlist", "2");
+        assert!(same.is_none());
+        commit_detail_navigation(&history, same, None);
+        assert_eq!(history.lock().unwrap().len(), 1);
+        assert_eq!(history.lock().unwrap()[0].id, "1");
+
+        // Opening a different detail keeps the existing push behaviour.
+        let different = detail_entry_for_history(Some(displayed), "playlist", "3");
+        assert_eq!(different.as_ref().unwrap().id, "2");
+        commit_detail_navigation(&history, different, None);
+        let ids = history
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.id.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec!["1", "2"]);
+    }
+
+    #[test]
+    fn detail_response_requires_latest_generation_and_matching_detail() {
+        let generation = AtomicU64::new(0);
+        let request = generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let current = generation.load(Ordering::Relaxed);
+        let previous = DetailEntry {
+            kind: "artist".to_string(),
+            id: "1".to_string(),
+            origin: "home".to_string(),
+            scroll: 0.0,
+        };
+        // First open from a non-detail page is allowed to switch to detail.
+        assert!(detail_response_allowed(
+            current, request, "home", "", "", "playlist", "42", None, "home"
+        ));
+        // Refreshing the displayed target is allowed.
+        assert!(detail_response_allowed(
+            current, request, "detail", "playlist", "42", "playlist", "42", None, "detail"
+        ));
+        // Opening another detail while the previous one is still visible is
+        // allowed because it is the page that started this request.
+        assert!(detail_response_allowed(
+            current,
+            request,
+            "detail",
+            "artist",
+            "1",
+            "playlist",
+            "42",
+            Some(&previous),
+            "detail"
+        ));
+        // Responses for another detail or another page are rejected.
+        assert!(!detail_response_allowed(
+            current,
+            request,
+            "detail",
+            "artist",
+            "42",
+            "playlist",
+            "42",
+            Some(&previous),
+            "detail"
+        ));
+        assert!(!detail_response_allowed(
+            current, request, "detail", "playlist", "7", "playlist", "42", None, "detail"
+        ));
+        assert!(!detail_response_allowed(
+            current, request, "library", "", "", "playlist", "42", None, "home"
+        ));
+        generation.fetch_add(1, Ordering::Relaxed);
+        assert!(!detail_response_allowed(
+            generation.load(Ordering::Relaxed),
+            request,
+            "home",
+            "playlist",
+            "42",
+            "playlist",
+            "42",
+            None,
+            "home"
+        ));
+    }
+
+    #[test]
+    fn detail_header_refresh_preserves_scroll_only_for_same_detail() {
+        assert_eq!(
+            detail_header_presentation("detail", "playlist", "42", "playlist", "42", 180.0, 0.0),
+            (true, 180.0)
+        );
+        assert_eq!(
+            detail_header_presentation("detail", "playlist", "41", "playlist", "42", 180.0, 64.0),
+            (false, 64.0)
+        );
+        assert_eq!(
+            detail_header_presentation("search", "playlist", "42", "playlist", "42", 180.0, 64.0),
+            (false, 64.0)
+        );
+        assert_eq!(
+            detail_header_presentation("detail", "artist", "42", "playlist", "42", 180.0, 64.0),
+            (false, 64.0)
+        );
+    }
+
+    #[test]
+    fn cached_detail_hit_synchronizes_catalog_detail() {
+        let catalog = Arc::new(Mutex::new(Catalog::default()));
+        let tracks = vec![
+            test_track("1", "first", "artist"),
+            test_track("2", "second", "artist"),
+        ];
+        sync_catalog_detail(&catalog, &tracks);
+        let ids = catalog
+            .lock()
+            .unwrap()
+            .detail
+            .iter()
+            .map(|track| track.id.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec!["1", "2"]);
+
+        sync_catalog_detail(&catalog, &[]);
+        assert!(catalog.lock().unwrap().detail.is_empty());
     }
 
     #[test]
@@ -9044,6 +10512,36 @@ mod tests {
     }
 
     #[test]
+    fn qr_poll_committed_login_wins_over_stale_generation() {
+        assert_eq!(
+            qr_poll_decision(true, false, 800),
+            QrPollDecision::ApplyLogin
+        );
+        assert_eq!(
+            qr_poll_decision(true, true, 803),
+            QrPollDecision::ApplyLogin
+        );
+        assert_eq!(qr_poll_decision(false, false, 801), QrPollDecision::Ignore);
+        assert_eq!(
+            qr_poll_decision(false, true, 801),
+            QrPollDecision::UpdateContinue
+        );
+        assert_eq!(
+            qr_poll_decision(false, true, 800),
+            QrPollDecision::UpdateStop
+        );
+    }
+
+    #[test]
+    fn empty_library_liked_placeholder_clears_card_identity() {
+        let item = empty_library_liked_item();
+        assert!(item.id.as_str().is_empty());
+        assert!(item.title.as_str().is_empty());
+        assert!(item.meta.as_str().is_empty());
+        assert!(!item.pinned);
+    }
+
+    #[test]
     fn play_report_is_deduplicated_per_instance_and_token() {
         let mut player = Player::default();
         player.pending_report = Some(PlayReport {
@@ -9062,6 +10560,54 @@ mod tests {
             source_id: "55".to_string(),
         });
         assert!(take_pending_report(&mut player, 8).is_none());
+    }
+
+    #[test]
+    fn play_report_target_must_match_session_epoch_account_and_expiry() {
+        assert!(report_target_matches(3, 3, Some("a"), Some("a"), false));
+        assert!(report_target_matches(0, 0, None, None, false));
+        assert!(!report_target_matches(3, 4, Some("a"), Some("a"), false));
+        assert!(!report_target_matches(3, 3, Some("a"), Some("b"), false));
+        assert!(!report_target_matches(3, 3, Some("a"), None, false));
+        assert!(!report_target_matches(3, 3, None, Some("a"), false));
+        assert!(!report_target_matches(3, 3, Some("a"), Some("a"), true));
+        assert!(!report_target_matches(0, 0, None, None, true));
+    }
+
+    #[test]
+    fn artist_links_filter_empty_names_and_fall_back_to_legacy_artist() {
+        let mut track = test_track("1", "Song", "Legacy Artist");
+        track.artist_id = "legacy-id".to_string();
+        track.artists = vec![
+            ArtistRef {
+                id: "10".to_string(),
+                name: "Alice".to_string(),
+            },
+            ArtistRef {
+                id: "11".to_string(),
+                name: String::new(),
+            },
+            ArtistRef {
+                id: "12".to_string(),
+                name: "Bob".to_string(),
+            },
+        ];
+        assert_eq!(
+            super::artist_link_pairs(&track),
+            vec![
+                ("10".to_string(), "Alice".to_string()),
+                ("12".to_string(), "Bob".to_string()),
+            ]
+        );
+
+        let fallback = test_track("2", "Song", "Legacy Artist");
+        assert_eq!(
+            super::artist_link_pairs(&fallback),
+            vec![("1".to_string(), "Legacy Artist".to_string())]
+        );
+
+        let empty = test_track("3", "Song", "");
+        assert!(super::artist_link_pairs(&empty).is_empty());
     }
 
     #[test]

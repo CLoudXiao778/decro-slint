@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const AUTH_COOKIE_NAMES: [&str; 3] = ["MUSIC_U", "MUSIC_R_U", "MUSIC_A"];
 
@@ -84,30 +85,272 @@ pub fn auth_cookie_fingerprints(cookies: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
+fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+fn trim_start_c_whitespace(value: &str) -> &str {
+    value.trim_start_matches(|c: char| c.is_ascii_whitespace())
+}
+
+fn trim_end_c_whitespace(value: &str) -> &str {
+    value.trim_end_matches(|c: char| c.is_ascii_whitespace())
+}
+
+/// Extract the trimmed `name=value` pair before the first attribute separator.
+/// Used by the shared Set-Cookie expiry parser and the Rust mirror merge.
+pub fn set_cookie_name_value(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let pair = line.split(';').next()?;
+    let (name, value) = pair.split_once('=')?;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some((name, value.trim()))
+}
+
+/// Prefix parser matching `strtoll(v, &endp, 10)` followed by `endp != v`.
+/// Returns `None` when no digits were consumed (empty value/garbage), so an
+/// unreadable Max-Age is treated as absent rather than as zero.
+fn parse_strtoll_prefix(value: &str) -> Option<i64> {
+    let bytes = value.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() && (bytes[index] as char).is_ascii_whitespace() {
+        index += 1;
+    }
+    let mut negative = false;
+    if index < bytes.len() && (bytes[index] == b'+' || bytes[index] == b'-') {
+        negative = bytes[index] == b'-';
+        index += 1;
+    }
+    let digit_start = index;
+    let mut magnitude: i128 = 0;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        magnitude = magnitude
+            .saturating_mul(10)
+            .saturating_add((bytes[index] - b'0') as i128);
+        index += 1;
+    }
+    if index == digit_start {
+        return None;
+    }
+    let parsed = if negative { -magnitude } else { magnitude };
+    Some(if parsed > i64::MAX as i128 {
+        i64::MAX
+    } else if parsed < i64::MIN as i128 {
+        i64::MIN
+    } else {
+        parsed as i64
+    })
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i128 {
+    let mut year = year as i128;
+    let month = month as i128;
+    let day = day as i128;
+    year -= if month <= 2 { 1 } else { 0 };
+    let era = (if year >= 0 { year } else { year - 399 }) / 400;
+    let yoe = year - era * 400;
+    let adjusted_month = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * adjusted_month + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+const HTTP_DATE_MONTHS: [&str; 12] = [
+    "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+];
+
+/// Parse `[Wday,] DD Mon YYYY HH:MM:SS` as UTC seconds, mirroring
+/// `parse_http_date` in `vendor/libnetease/src/core/cookiejar.c`.
+fn parse_http_date(value: &str) -> Option<i64> {
+    let tokens: Vec<&str> = value.split_ascii_whitespace().collect();
+    let (day, month, year, time) = if tokens.len() >= 5
+        && tokens[1].parse::<i64>().is_ok()
+        && tokens[3].parse::<i64>().is_ok()
+    {
+        (tokens[1], tokens[2], tokens[3], tokens[4])
+    } else if tokens.len() >= 4
+        && tokens[0].parse::<i64>().is_ok()
+        && tokens[2].parse::<i64>().is_ok()
+    {
+        (tokens[0], tokens[1], tokens[2], tokens[3])
+    } else {
+        return None;
+    };
+    let day: i64 = day.parse().ok()?;
+    let year: i64 = year.parse().ok()?;
+    let lower_month = month.to_ascii_lowercase();
+    let month_index = HTTP_DATE_MONTHS
+        .iter()
+        .position(|candidate| lower_month.as_bytes().get(..3) == Some(candidate.as_bytes()))?;
+    let mut time_parts = time.split(':');
+    let hour: i64 = time_parts.next()?.parse().ok()?;
+    let minute: i64 = time_parts.next()?.parse().ok()?;
+    let second: i64 = time_parts.next()?.parse().ok()?;
+    if day <= 0 || hour < 0 || minute < 0 || second < 0 {
+        return None;
+    }
+    let year = if year < 100 {
+        if year < 70 {
+            year + 2000
+        } else {
+            year + 1900
+        }
+    } else {
+        year
+    };
+    let days = days_from_civil(year, (month_index + 1) as i64, day);
+    let total = days * 86400 + hour as i128 * 3600 + minute as i128 * 60 + second as i128;
+    Some(if total > i64::MAX as i128 {
+        i64::MAX
+    } else if total < i64::MIN as i128 {
+        i64::MIN
+    } else {
+        total as i64
+    })
+}
+
+/// Whether a `Set-Cookie` line means "delete this cookie", matching the C jar's
+/// `set_cookie_says_delete`: only the attribute section after the first `;` is
+/// inspected, Max-Age wins over Expires, and unparseable attributes are treated
+/// as absent (conservative: never delete on a malformed line).
+pub fn set_cookie_deletes(line: &str, now_unix: u64) -> bool {
+    let Some(semicolon) = line.find(';') else {
+        return false;
+    };
+    let mut has_max_age = false;
+    let mut max_age: i64 = 0;
+    let mut has_expires = false;
+    let mut expires: i64 = 0;
+    for attribute in line[semicolon + 1..].split(';') {
+        let attribute = trim_start_c_whitespace(attribute);
+        if attribute.is_empty() {
+            continue;
+        }
+        let Some(equals) = attribute.find('=') else {
+            continue;
+        };
+        let key = trim_end_c_whitespace(&attribute[..equals]);
+        let value = &attribute[equals + 1..];
+        if key.len() == 7 && key.eq_ignore_ascii_case("Max-Age") {
+            match parse_strtoll_prefix(value) {
+                Some(parsed) => {
+                    has_max_age = true;
+                    max_age = parsed;
+                }
+                None => has_max_age = false,
+            }
+        } else if key.len() == 7 && key.eq_ignore_ascii_case("Expires") {
+            match parse_http_date(value) {
+                Some(parsed) => {
+                    has_expires = true;
+                    expires = parsed;
+                }
+                None => has_expires = false,
+            }
+        }
+    }
+    if has_max_age {
+        max_age <= 0
+    } else if has_expires {
+        let now = if now_unix > i64::MAX as u64 {
+            i64::MAX
+        } else {
+            now_unix as i64
+        };
+        expires <= now
+    } else {
+        false
+    }
+}
+
+fn is_cookie_attribute_name(name: &str) -> bool {
+    const ATTRS: [&str; 14] = [
+        "path",
+        "domain",
+        "expires",
+        "max-age",
+        "secure",
+        "httponly",
+        "samesite",
+        "version",
+        "comment",
+        "commenturl",
+        "discard",
+        "port",
+        "priority",
+        "partitioned",
+    ];
+    ATTRS.iter().any(|attr| name.eq_ignore_ascii_case(attr))
+}
+
+/// Apply one `Set-Cookie` line to a temporary/live jar using the same
+/// Max-Age/Expires deletion rules as the C cookie jar.
+pub fn apply_set_cookie_line(jar: &mut BTreeMap<String, String>, line: &str, now_unix: u64) {
+    let trimmed = trim_start_c_whitespace(line);
+    if trimmed.is_empty() {
+        return;
+    }
+    let first = trimmed.split(';').next().unwrap_or(trimmed);
+    let Some(equals) = first.find('=') else {
+        if set_cookie_deletes(trimmed, now_unix) {
+            let name = first.trim();
+            if !name.is_empty() {
+                jar.remove(name);
+            }
+        }
+        return;
+    };
+    let name = first[..equals].trim();
+    if name.is_empty() {
+        return;
+    }
+    if set_cookie_deletes(trimmed, now_unix) {
+        jar.remove(name);
+        return;
+    }
+    let value = first[equals + 1..].trim();
+    if is_cookie_attribute_name(name)
+        || (name.eq_ignore_ascii_case("NMTID") && value == "some_random_id_from_strategy")
+    {
+        return;
+    }
+    jar.insert(name.to_string(), value.to_string());
+}
+
 /// Merge already-filtered Set-Cookie lines into a temporary jar. Used to
 /// validate a candidate cookie set before it is allowed into the live C jar.
 pub fn merge_set_cookie_lines(jar: &mut BTreeMap<String, String>, raw: &str) {
+    let now = unix_seconds();
     for line in raw.lines() {
-        let Some(pair) = line.split(';').next() else {
-            continue;
-        };
-        let Some((name, value)) = pair.split_once('=') else {
+        apply_set_cookie_line(jar, line, now);
+    }
+}
+
+/// Merge a `Cookie`/document.cookie-style header (`a=b; c=d`) into a temporary
+/// jar, mirroring the C `ne_jar_merge_cookie_str` attribute filtering.
+pub fn merge_cookie_header_into(jar: &mut BTreeMap<String, String>, raw: &str) {
+    for part in raw.split(';') {
+        let Some((name, value)) = part.trim().split_once('=') else {
             continue;
         };
         let name = name.trim();
-        if name.is_empty() {
+        let value = value.trim();
+        if name.is_empty() || is_cookie_attribute_name(name) {
             continue;
         }
-        let value = value.trim();
-        let lower = line.to_ascii_lowercase();
-        let expired = value.is_empty()
-            || lower.contains("max-age=0")
-            || lower.contains("expires=thu, 01 jan 1970");
-        if expired {
-            jar.remove(name);
-        } else {
-            jar.insert(name.to_string(), value.to_string());
+        if name.eq_ignore_ascii_case("NMTID") && value == "some_random_id_from_strategy" {
+            continue;
         }
+        jar.insert(name.to_string(), value.to_string());
     }
 }
 
@@ -203,6 +446,7 @@ impl FilteredSetCookies {
 pub fn filter_set_cookies(raw: &str, context: &CookieFilterContext) -> FilteredSetCookies {
     let mut result = FilteredSetCookies::default();
     let mut kept_lines = Vec::new();
+    let now = unix_seconds();
     for line in raw.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -217,10 +461,7 @@ pub fn filter_set_cookies(raw: &str, context: &CookieFilterContext) -> FilteredS
         if name.is_empty() {
             continue;
         }
-        let lower = line.to_ascii_lowercase();
-        let expired = value.is_empty()
-            || lower.contains("max-age=0")
-            || lower.contains("expires=thu, 01 jan 1970");
+        let expired = set_cookie_deletes(line, now);
         let auth = is_auth_cookie_name(name);
         let reason = if context.request_epoch != context.current_epoch {
             Some("stale-epoch")
@@ -291,21 +532,27 @@ impl PendingSetCookies {
             return None;
         }
         if self.epoch == epoch {
-            let lines = std::mem::take(&mut self.lines);
-            Some(lines)
-        } else {
-            self.lines.clear();
-            None
+            return Some(std::mem::take(&mut self.lines));
         }
+        if self.epoch < epoch {
+            // Old pending batch from a previous cookie session: drop it.
+            self.lines.clear();
+            return None;
+        }
+        // A newer rotation's batch arrived after the caller captured its
+        // epoch; keep it for the matching flush instead of dropping it.
+        None
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        cookie_fingerprint, cookie_header, cookie_map, filter_set_cookies, has_auth_cookie,
-        is_auth_cookie_name, is_login_path, CookieFilterContext, PendingSetCookies,
+        apply_set_cookie_line, cookie_fingerprint, cookie_header, cookie_map, filter_set_cookies,
+        has_auth_cookie, is_auth_cookie_name, is_login_path, merge_cookie_header_into,
+        merge_set_cookie_lines, set_cookie_deletes, CookieFilterContext, PendingSetCookies,
     };
+    use std::collections::BTreeMap;
 
     fn context() -> CookieFilterContext {
         CookieFilterContext {
@@ -452,6 +699,168 @@ mod tests {
             pending.take_if_epoch(5).as_deref(),
             Some("MUSIC_U=new\n__csrf=next")
         );
+    }
+
+    #[test]
+    fn pending_newer_batch_is_preserved_for_the_matching_flush() {
+        let mut pending = PendingSetCookies::default();
+        pending.push("MUSIC_U=rotated", 6);
+        // A timer that captured epoch 5 must not discard the newer epoch 6
+        // batch; the next timer tick with epoch 6 takes it intact.
+        assert_eq!(pending.take_if_epoch(5), None);
+        assert_eq!(pending.epoch, 6);
+        assert_eq!(pending.lines, "MUSIC_U=rotated");
+        assert_eq!(pending.take_if_epoch(6).as_deref(), Some("MUSIC_U=rotated"));
+        assert!(pending.lines.is_empty());
+        assert_eq!(pending.take_if_epoch(6), None);
+    }
+
+    #[test]
+    fn expired_auth_cookie_variants_are_blocked_by_filter() {
+        for line in [
+            "MUSIC_U=old; Max-Age=-1",
+            "MUSIC_U=old; Max-Age=0",
+            "MUSIC_U=old; max-age=0",
+            "MUSIC_U=old; Max-Age= 0",
+            "MUSIC_U=old; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+            "MUSIC_U=old; Max-Age=abc; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+        ] {
+            let filtered = filter_set_cookies(line, &context());
+            assert!(filtered.kept.is_empty(), "must block deletion: {line}");
+            assert_eq!(filtered.ignored[0].reason, "auth-delete-blocked");
+        }
+        for line in [
+            "MUSIC_U=value_max-age=0; Path=/",
+            "MUSIC_U=max-age=0",
+            "MUSIC_U=old; Max-Age=3600; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+            "MUSIC_U=old; Expires=not-a-date",
+            "MUSIC_U=",
+            "MUSIC_U=; Path=/",
+        ] {
+            let filtered = filter_set_cookies(line, &context());
+            assert_eq!(filtered.kept.as_str(), line, "must keep non-delete: {line}");
+            assert!(filtered.ignored.is_empty(), "unexpected ignore: {line}");
+        }
+    }
+
+    #[test]
+    fn set_cookie_delete_parser_matches_c_jar_semantics() {
+        let now = 1_700_000_000;
+        assert!(set_cookie_deletes("MUSIC_U=old; Max-Age=-1", now));
+        assert!(set_cookie_deletes("MUSIC_U=old; Max-Age=0", now));
+        assert!(set_cookie_deletes("MUSIC_U=old; max-age=0", now));
+        assert!(set_cookie_deletes("MUSIC_U=old; Max-Age= 0", now));
+        assert!(set_cookie_deletes("MUSIC_U=old; Max-Age=+0", now));
+        assert!(set_cookie_deletes("MUSIC_U=old; Max-Age = -5", now));
+        assert!(set_cookie_deletes(
+            "MUSIC_U=old; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+            now
+        ));
+        assert!(set_cookie_deletes(
+            "MUSIC_U=old; Expires=01 Jan 1970 00:00:00",
+            now
+        ));
+        assert!(set_cookie_deletes(
+            "MUSIC_U=old; Expires=Thu, 01 Jan 1970 00:00:00",
+            now
+        ));
+        assert!(set_cookie_deletes(
+            "MUSIC_U=old; Expires=Sat, 01 Jan 2000 00:00:00 GMT",
+            now
+        ));
+        assert!(set_cookie_deletes(
+            "MUSIC_U=old; Expires=01 Jan 70 00:00:00 GMT",
+            now
+        ));
+        assert!(set_cookie_deletes(
+            "MUSIC_U=old; Expires=01 Jan 1970 00:00:00 GMT; Path=/",
+            now
+        ));
+        assert!(!set_cookie_deletes(
+            "MUSIC_U=old; Expires=Fri, 01 Jan 2099 00:00:00 GMT",
+            now
+        ));
+        assert!(!set_cookie_deletes(
+            "MUSIC_U=old; Expires=01 Jan 69 00:00:00 GMT",
+            now
+        ));
+        // Max-Age takes precedence over a stale Expires attribute.
+        assert!(!set_cookie_deletes(
+            "MUSIC_U=old; Max-Age=3600; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+            now
+        ));
+        assert!(!set_cookie_deletes("MUSIC_U=old; Max-Age=abc", now));
+        assert!(!set_cookie_deletes("MUSIC_U=old; Max-Age=", now));
+        assert!(!set_cookie_deletes("MUSIC_U=old; Max-Age=-", now));
+        assert!(!set_cookie_deletes("MUSIC_U=old; Max-Age=+", now));
+        // An invalid Max-Age is absent, so Expires still applies.
+        assert!(set_cookie_deletes(
+            "MUSIC_U=old; Max-Age=abc; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+            now
+        ));
+        // The keyword in the value or with no attribute section never deletes.
+        assert!(!set_cookie_deletes("MUSIC_U=value_max-age=0; Path=/", now));
+        assert!(!set_cookie_deletes("MUSIC_U=max-age=0", now));
+        assert!(!set_cookie_deletes("MUSIC_U=old; Path=/", now));
+        assert!(!set_cookie_deletes("MUSIC_U=", now));
+        assert!(!set_cookie_deletes("MUSIC_U=; Path=/", now));
+        // Malformed dates are conservative (kept).
+        assert!(!set_cookie_deletes(
+            "MUSIC_U=old; Expires=Thu, 00 Jan 1970 00:00:00 GMT",
+            now
+        ));
+        assert!(!set_cookie_deletes("MUSIC_U=old; Expires=not-a-date", now));
+        assert!(!set_cookie_deletes(
+            "MUSIC_U=old; Expires=Thu, 01 Foo 1970 00:00:00 GMT",
+            now
+        ));
+        // Last attribute of the same kind wins, mirroring the C parser.
+        assert!(!set_cookie_deletes(
+            "MUSIC_U=old; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Expires=bad",
+            now
+        ));
+        assert!(set_cookie_deletes(
+            "MUSIC_U=old; Expires=bad; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+            now
+        ));
+    }
+
+    #[test]
+    fn apply_set_cookie_line_matches_expiry_and_empty_value_rules() {
+        let now = 1_700_000_000;
+        let mut jar = cookie_map("MUSIC_U=old; NMTID=keep");
+        apply_set_cookie_line(&mut jar, "MUSIC_U=old; Max-Age=-1", now);
+        assert!(!jar.contains_key("MUSIC_U"));
+        assert_eq!(jar.get("NMTID").map(String::as_str), Some("keep"));
+
+        apply_set_cookie_line(&mut jar, "NMTID=new; Path=/", now);
+        assert_eq!(jar.get("NMTID").map(String::as_str), Some("new"));
+
+        apply_set_cookie_line(&mut jar, "MUSIC_U=; Path=/", now);
+        assert_eq!(jar.get("MUSIC_U").map(String::as_str), Some(""));
+
+        let mut merged = cookie_map("NMTID=keep");
+        merge_set_cookie_lines(
+            &mut merged,
+            "MUSIC_U=fresh; Max-Age=3600\nNMTID=gone; Max-Age=0",
+        );
+        assert_eq!(merged.get("MUSIC_U").map(String::as_str), Some("fresh"));
+        assert!(!merged.contains_key("NMTID"));
+    }
+
+    #[test]
+    fn merge_cookie_header_into_filters_attributes_and_fake_nmtid() {
+        let mut jar = BTreeMap::new();
+        jar.insert("OLD".to_string(), "1".to_string());
+        merge_cookie_header_into(
+            &mut jar,
+            "MUSIC_U=music; __csrf=csrf; Path=/; NMTID=some_random_id_from_strategy",
+        );
+        assert_eq!(jar.get("MUSIC_U").map(String::as_str), Some("music"));
+        assert_eq!(jar.get("__csrf").map(String::as_str), Some("csrf"));
+        assert!(!jar.contains_key("Path"));
+        assert!(!jar.contains_key("NMTID"));
+        assert_eq!(jar.get("OLD").map(String::as_str), Some("1"));
     }
 
     #[test]

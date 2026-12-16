@@ -22,7 +22,8 @@ void ne_http_resp_free(ne_http_resp *r);
 
 /* A transport implements a single "do a request, get a response" primitive.
  * method is "POST" or "GET" (body/content_type only used for POST);
- * cookie_header may be NULL. Always returns a malloc'd resp, never NULL.
+ * cookie_header may be NULL. Returns a malloc'd resp; NULL is treated by the
+ * request layer as a transport error (allocation failure fallback).
  * Set-Cookie response headers MUST be captured by the transport into
  * resp->set_cookies as the RAW header values, one per '\n'-terminated line
  * (attributes included — the jar filters them; see cookiejar.c). The request

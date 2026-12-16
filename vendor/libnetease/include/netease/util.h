@@ -57,6 +57,31 @@ typedef pthread_mutex_t ne_mutex;
 #define NE_MUTEX_DESTROY(m) pthread_mutex_destroy(&(m))
 #endif
 
+/* ── portable one-time initialization ────────────────────
+ * Statically initializable (NE_ONCE_INIT) and safe when several threads race
+ * on the first call: ne_once_call() runs fn exactly once and waits until it
+ * has completed on every other caller. Windows uses InterlockedCompareExchange
+ * (no _WIN32_WINNT bump needed for SRWLOCK/InitOnce); POSIX uses pthread_once. */
+#ifdef _WIN32
+typedef volatile LONG ne_once_t;
+#define NE_ONCE_INIT 0
+static inline void ne_once_call(ne_once_t *once, void (*fn)(void)) {
+    if (InterlockedCompareExchange(once, 2, 2) == 2) return;
+    if (InterlockedCompareExchange(once, 1, 0) == 0) {
+        fn();
+        InterlockedExchange(once, 2);
+    } else {
+        while (InterlockedCompareExchange(once, 2, 2) != 2) Sleep(0);
+    }
+}
+#else
+typedef pthread_once_t ne_once_t;
+#define NE_ONCE_INIT PTHREAD_ONCE_INIT
+static inline void ne_once_call(ne_once_t *once, void (*fn)(void)) {
+    pthread_once(once, fn);
+}
+#endif
+
 /* POSIX string helpers MSVC lacks: strtok_s has the same signature as
  * strtok_r, _stricmp/_strnicmp are the case-insensitive comparisons */
 #ifdef _MSC_VER
