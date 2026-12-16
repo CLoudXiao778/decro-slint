@@ -595,9 +595,12 @@ ne_resp *ne_login_cellphone_captcha(const char *phone, const char *captcha,
  * anything. Keep the CallWeapi semantics. */
 ne_resp *ne_login_refresh(void) {
     ne_apply_request_strategy();
-    const char *csrf = ne_jar_get(ne_global_jar(), "__csrf");
+    /* Private copy under the jar lock: a concurrent reload/import/clear could
+     * otherwise free the live jar (and this string) before jmap_put reads it. */
+    char *csrf = ne_global_jar_get_copy("__csrf");
     jmap *data = jmap_new();
     jmap_put(data, "csrf_token", csrf ? csrf : "");
+    free(csrf);
     char url[640];
     snprintf(url, sizeof url, "%s/weapi/login/token/refresh", ne_api_base());
     ne_resp *r = ne_call_weapi(url, data);

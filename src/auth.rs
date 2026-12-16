@@ -94,19 +94,38 @@ fn load_cached_account() -> Option<Account> {
     (!account.user_id.is_empty()).then_some(account)
 }
 
-fn save_cached_account(account: &Account) {
-    if let Ok(text) = serde_json::to_string(account) {
-        let path = crate::paths::account_cache_path();
-        let temporary = path.with_extension(format!("json.tmp.{}", std::process::id()));
-        if fs::write(&temporary, &text).is_ok() {
-            if fs::rename(&temporary, &path).is_err() {
-                let _ = fs::remove_file(&temporary);
-            }
-        }
+/// Caller must hold `state::lock_auth_commit()`.
+fn save_cached_account_locked(account: &Account) {
+    let Ok(text) = serde_json::to_string(account) else {
+        return;
+    };
+    let path = crate::paths::account_cache_path();
+    let temporary = path.with_extension(format!(
+        "json.tmp.{}.{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    if let Err(error) = fs::write(&temporary, &text) {
+        let _ = fs::remove_file(&temporary);
+        crate::logger::log(
+            "warn",
+            "auth",
+            &format!("account cache write failed: {error}"),
+        );
+        return;
+    }
+    if let Err(error) = fs::rename(&temporary, &path) {
+        let _ = fs::remove_file(&temporary);
+        crate::logger::log(
+            "warn",
+            "auth",
+            &format!("account cache rename failed: {error}"),
+        );
     }
 }
 
-fn clear_cached_account() {
+/// Caller must hold `state::lock_auth_commit()`.
+fn clear_cached_account_locked() {
     let _ = fs::remove_file(crate::paths::account_cache_path());
 }
 
@@ -238,13 +257,14 @@ fn merge_set_cookies(
         .filter(|value| !value.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
+    let snapshot = crate::state::cookie_snapshot();
     let filtered = crate::cookie_policy::filter_set_cookies(
         &raw,
         &crate::cookie_policy::CookieFilterContext {
             request_authenticated: true,
             request_epoch,
-            current_epoch: crate::state::cookie_epoch(),
-            current_authenticated: true,
+            current_epoch: snapshot.epoch,
+            current_authenticated: snapshot.authenticated,
             login_request: true,
             allow_auth_delete: false,
         },
@@ -257,28 +277,7 @@ fn merge_set_cookies(
             filtered.summary()
         ),
     );
-    for line in filtered.kept.lines() {
-        let Some(pair) = line.split(';').next() else {
-            continue;
-        };
-        let Some((name, value)) = pair.split_once('=') else {
-            continue;
-        };
-        let name = name.trim();
-        let value = value.trim();
-        if name.is_empty() {
-            continue;
-        }
-        let lower = line.to_ascii_lowercase();
-        let expired = value.is_empty()
-            || lower.contains("max-age=0")
-            || lower.contains("expires=thu, 01 jan 1970");
-        if expired {
-            jar.remove(name);
-        } else {
-            jar.insert(name.to_string(), value.to_string());
-        }
-    }
+    crate::cookie_policy::merge_set_cookie_lines(jar, &filtered.kept);
 }
 
 fn account_from_json(json: &Value) -> Option<Account> {
@@ -306,13 +305,34 @@ fn account_from_json(json: &Value) -> Option<Account> {
     })
 }
 
+fn payload_code(json: &Value) -> Option<i64> {
+    match json.get("code") {
+        Some(Value::Number(number)) => number.as_i64(),
+        Some(Value::String(text)) => {
+            let text = text.trim();
+            if text.is_empty() {
+                None
+            } else {
+                text.parse().ok()
+            }
+        }
+        _ => None,
+    }
+}
+
 /// A successful HTTP response can still carry a NetEase business error. Only a
 /// valid account payload or the explicit "not logged in" codes may be treated
-/// as a null profile; risk-control/transient codes must keep the saved cookie.
-fn account_response_error(json: &Value) -> Option<String> {
-    let code = json.get("code").and_then(Value::as_i64)?;
+/// as a null profile; missing/non-integer codes are errors, never success, and
+/// risk-control/transient codes must keep the saved cookie.
+fn classify_account_payload(http_status: u16, json: &Value) -> Result<Option<Account>, String> {
+    if !(200..=299).contains(&http_status) {
+        return Err(format!("账号信息读取失败: HTTP {http_status}"));
+    }
+    let Some(code) = payload_code(json) else {
+        return Err("账号信息缺少有效的状态码".to_string());
+    };
     if matches!(code, 0 | 200 | 301) {
-        return None;
+        return Ok(account_from_json(json));
     }
     let message = json
         .get("message")
@@ -320,8 +340,10 @@ fn account_response_error(json: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .filter(|message| !message.is_empty())
         .unwrap_or("网易云拒绝了账号检查");
-    Some(format!("{message}（{code}）"))
+    Err(format!("{message}（{code}）"))
 }
+
+const MAX_ACCOUNT_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 async fn fetch_account(state: &AppState, cookies: &str) -> Result<Option<Account>, String> {
     let request_epoch = crate::state::cookie_epoch();
@@ -334,7 +356,12 @@ async fn fetch_account(state: &AppState, cookies: &str) -> Result<Option<Account
         .send()
         .await
         .map_err(|e| format!("读取账号信息失败: {e}"))?;
-
+    let status = response.status();
+    if !status.is_success() {
+        let error = format!("账号信息读取失败: HTTP {status}");
+        crate::logger::log("warn", "auth", &format!("account check failed: {error}"));
+        return Err(error);
+    }
     let raw = response
         .headers()
         .get_all(reqwest::header::SET_COOKIE)
@@ -343,35 +370,39 @@ async fn fetch_account(state: &AppState, cookies: &str) -> Result<Option<Account
         .filter(|value| !value.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
-    if !raw.is_empty() {
+    let bytes = crate::libnetease::read_response_limited(response, MAX_ACCOUNT_RESPONSE_BYTES)
+        .await
+        .map_err(|e| format!("账号信息读取失败: {e}"))?;
+    let json: Value = serde_json::from_slice(&bytes).map_err(|e| format!("账号信息格式异常: {e}"))?;
+    let result = classify_account_payload(status.as_u16(), &json);
+    if let Err(error) = &result {
+        crate::logger::log("warn", "auth", &format!("account check failed: {error}"));
+        return Err(error.clone());
+    }
+    if matches!(&result, Ok(Some(_))) && !raw.is_empty() {
         let filtered = crate::libnetease::filter_response_set_cookies(
             &raw,
             "/api/nuser/account/get",
             request_authenticated,
             request_epoch,
         );
-        if crate::libnetease::apply_filtered_response_cookies(
+        let _auth = crate::state::lock_auth_commit();
+        if crate::libnetease::apply_filtered_response_cookies_locked(
             &filtered,
             "/api/nuser/account/get",
             request_epoch,
         ) {
             let merge_epoch = crate::state::cookie_epoch();
-            if state.merge_set_cookie(&filtered.kept, "/api/nuser/account/get", merge_epoch) {
-                persist_state_cookies(state);
+            if state.merge_set_cookie_locked(
+                &filtered.kept,
+                "/api/nuser/account/get",
+                merge_epoch,
+            ) {
+                persist_state_cookies_locked(state);
             }
         }
     }
-
-    let json: Value = response
-        .json()
-        .await
-        .map_err(|e| format!("账号信息格式异常: {e}"))?;
-    if let Some(error) = account_response_error(&json) {
-        crate::logger::log("warn", "auth", &format!("account check failed: {error}"));
-        return Err(error);
-    }
-
-    Ok(account_from_json(&json))
+    result
 }
 
 /// Account validation used before a candidate cookie set is allowed into the
@@ -386,19 +417,33 @@ async fn fetch_account_quiet(state: &AppState, cookies: &str) -> Result<Option<A
         .send()
         .await
         .map_err(|e| format!("读取账号信息失败: {e}"))?;
-    let json: Value = response
-        .json()
-        .await
-        .map_err(|e| format!("账号信息格式异常: {e}"))?;
-    if let Some(error) = account_response_error(&json) {
-        return Err(error);
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("账号信息读取失败: HTTP {status}"));
     }
-    Ok(account_from_json(&json))
+    let bytes = crate::libnetease::read_response_limited(response, MAX_ACCOUNT_RESPONSE_BYTES)
+        .await
+        .map_err(|e| format!("账号信息读取失败: {e}"))?;
+    let json: Value = serde_json::from_slice(&bytes).map_err(|e| format!("账号信息格式异常: {e}"))?;
+    classify_account_payload(status.as_u16(), &json)
 }
 
 async fn fetch_account_with_retry(state: &AppState, cookies: &str) -> Option<Account> {
     for attempt in 0..3 {
         match fetch_account(state, cookies).await {
+            Ok(Some(account)) => return Some(account),
+            Ok(None) | Err(_) if attempt < 2 => {
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            }
+            _ => break,
+        }
+    }
+    None
+}
+
+async fn fetch_account_with_retry_quiet(state: &AppState, cookies: &str) -> Option<Account> {
+    for attempt in 0..3 {
+        match fetch_account_quiet(state, cookies).await {
             Ok(Some(account)) => return Some(account),
             Ok(None) | Err(_) if attempt < 2 => {
                 tokio::time::sleep(std::time::Duration::from_millis(350)).await;
@@ -655,10 +700,23 @@ fn classify_refresh(http_status: i64, code: i64, biz_code: Option<i64>) -> Refre
 
 #[derive(Debug)]
 pub enum SessionRefresh {
+    /// Refresh was not attempted or its result was discarded because another
+    /// refresh holds the lock, backoff is active, or the session/cookie epoch
+    /// changed. This is not proof that the credentials are invalid.
     Skipped,
+    /// There is no auth cookie to refresh. Unlike `Skipped`, this is a real
+    /// logged-out state and must not keep the app in an offline retry loop.
+    NoCredentials,
     Ok {
         rotated: bool,
         biz_code: Option<i64>,
+    },
+    /// The token endpoint rejected the refresh, but an independent account
+    /// lookup proved the credentials still belong to a valid account. Keep
+    /// the live session intact instead of expiring it.
+    Kept {
+        account: Account,
+        message: String,
     },
     Unauthorized {
         code: i64,
@@ -675,14 +733,41 @@ pub enum SessionRefresh {
     },
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum WebRefreshError {
+    /// Network failure, non-2xx response, or account validation error. The
+    /// saved cookie must be kept for a later retry.
+    Transient(String),
+    /// The session/cookie epoch changed while the web refresh was in flight.
+    Skipped(String),
+}
+
+impl WebRefreshError {
+    fn message(&self) -> &str {
+        match self {
+            Self::Transient(message) | Self::Skipped(message) => message,
+        }
+    }
+}
+
+fn classify_web_refresh_error(
+    error: WebRefreshError,
+    session_changed_or_expired: bool,
+) -> SessionRefresh {
+    match error {
+        WebRefreshError::Skipped(_) => SessionRefresh::Skipped,
+        WebRefreshError::Transient(_) if session_changed_or_expired => SessionRefresh::Skipped,
+        WebRefreshError::Transient(message) => SessionRefresh::Transient { message },
+    }
+}
+
 /// How a successful account lookup that returned no profile must be handled.
 ///
 /// This mirrors Cirro's `AccountRepository`: a completed login-status request
-/// with `profile == null` means the cookie is definitely dead, while only a
-/// failed request keeps the cookie for an offline retry. A refresh can rescue
-/// the session, but a rejected/skipped/unchanged refresh cannot, so it must
-/// become a visible logout instead of a fake "logged in but only trial audio"
-/// state.
+/// with `profile == null` means the cookie is dead once a refresh either
+/// succeeded with a new cookie or was definitively rejected. Transport errors
+/// and inconclusive skips keep the cookie for an offline retry; a missing auth
+/// cookie (`NoCredentials`) is always a logout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NullAccountOutcome {
     LoggedOut,
@@ -691,12 +776,35 @@ enum NullAccountOutcome {
 
 fn null_account_outcome(refresh: &SessionRefresh) -> NullAccountOutcome {
     match refresh {
-        SessionRefresh::Transient { .. } => NullAccountOutcome::Offline,
-        SessionRefresh::Skipped
+        SessionRefresh::Transient { .. }
+        | SessionRefresh::Skipped
+        | SessionRefresh::Kept { .. } => NullAccountOutcome::Offline,
+        SessionRefresh::NoCredentials
         | SessionRefresh::Ok { .. }
         | SessionRefresh::Unauthorized { .. }
         | SessionRefresh::Failed { .. } => NullAccountOutcome::LoggedOut,
     }
+}
+
+/// A recovered account may only be written after every await point completed
+/// and the session is still the one that was checked.
+fn recovery_write_allowed(
+    current_epoch: u64,
+    expected_epoch: u64,
+    session_expired: bool,
+    has_auth: bool,
+) -> bool {
+    current_epoch == expected_epoch && !session_expired && has_auth
+}
+
+/// A successful web refresh may clear the explicit-expiry marker only after
+/// the session epoch and auth cookie were re-checked.
+fn should_clear_session_expired(
+    current_epoch: u64,
+    expected_epoch: u64,
+    has_auth: bool,
+) -> bool {
+    current_epoch == expected_epoch && has_auth
 }
 
 fn web_refresh_is_success(
@@ -717,26 +825,47 @@ fn web_refresh_is_success(
     }
 }
 
+fn rotation_validation_matches(
+    expected: Option<&Account>,
+    result: &Result<Option<Account>, String>,
+) -> bool {
+    match (expected, result) {
+        (Some(expected), Ok(Some(found))) => expected.user_id == found.user_id,
+        (None, Ok(Some(_))) => true,
+        _ => false,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RefreshCommit {
+    Skipped,
+    Committed { persisted: bool },
+}
+
 /// Apply verified refresh cookies to the C jar, Rust mirror and DPAPI file.
-/// The session epoch is checked again immediately before the DPAPI write so a
-/// concurrent login cannot be overwritten by a stale refresh result.
-fn persist_refreshed_cookies(
+/// Caller must hold `state::lock_auth_commit()`; epoch/expired checks happen
+/// inside the same critical section so no stale refresh can overwrite a newer
+/// login, logout or expiry.
+fn persist_refreshed_cookies_locked(
     state: &AppState,
     cookies: &str,
     reason: &str,
     expected_session_epoch: u64,
 ) -> bool {
-    if !has_auth_cookie(cookies) || state.session_epoch() != expected_session_epoch {
+    if !has_auth_cookie(cookies)
+        || state.session_epoch() != expected_session_epoch
+        || SESSION_EXPIRED.load(Ordering::Relaxed)
+    {
         crate::logger::log(
             "info",
             "auth",
-            &format!("{reason} cookies discarded: session changed"),
+            &format!("{reason} cookies discarded: session changed or expired"),
         );
         return false;
     }
     crate::libnetease::set_cookies(cookies);
     crate::libnetease::clear_pending_set_cookies(reason);
-    state.set_cookies(Some(cookies.to_string()));
+    state.set_cookies_locked(Some(cookies.to_string()));
     if state.session_epoch() != expected_session_epoch {
         crate::logger::log(
             "info",
@@ -758,10 +887,90 @@ fn persist_refreshed_cookies(
     }
 }
 
-fn rollback_refreshed_cookies(state: &AppState, before: &str) {
-    crate::libnetease::set_cookies(before);
-    crate::libnetease::clear_pending_set_cookies("refresh-web-rollback");
-    state.set_cookies(Some(before.to_string()));
+fn commit_refreshed_cookies(
+    state: &AppState,
+    cookies: &str,
+    reason: &str,
+    expected_session_epoch: u64,
+    expected_cookie_epoch: Option<u64>,
+) -> RefreshCommit {
+    let _auth = crate::state::lock_auth_commit();
+    if state.session_epoch() != expected_session_epoch
+        || SESSION_EXPIRED.load(Ordering::Relaxed)
+    {
+        crate::logger::log(
+            "info",
+            "auth",
+            &format!("{reason} commit discarded: session changed or expired"),
+        );
+        return RefreshCommit::Skipped;
+    }
+    if let Some(expected_cookie_epoch) = expected_cookie_epoch {
+        if crate::state::cookie_epoch() != expected_cookie_epoch {
+            crate::logger::log(
+                "info",
+                "auth",
+                &format!("{reason} commit discarded: cookie epoch changed"),
+            );
+            return RefreshCommit::Skipped;
+        }
+    }
+    if !has_auth_cookie(cookies) {
+        crate::logger::log(
+            "info",
+            "auth",
+            &format!("{reason} commit discarded: no auth cookie"),
+        );
+        return RefreshCommit::Skipped;
+    }
+    if !should_clear_session_expired(
+        state.session_epoch(),
+        expected_session_epoch,
+        has_auth_cookie(cookies),
+    ) {
+        crate::logger::log(
+            "info",
+            "auth",
+            &format!("{reason} commit discarded: session/auth check failed"),
+        );
+        return RefreshCommit::Skipped;
+    }
+    let persisted =
+        persist_refreshed_cookies_locked(state, cookies, reason, expected_session_epoch);
+    SESSION_EXPIRED.store(false, Ordering::Relaxed);
+    reset_refresh_backoff();
+    RefreshCommit::Committed { persisted }
+}
+
+/// Restore the cookie jar/mirror/DPAPI to a known value. Caller must hold
+/// `state::lock_auth_commit()`.
+fn restore_cookie_state_locked(state: &AppState, cookies: &str, reason: &str) {
+    crate::libnetease::set_cookies(cookies);
+    crate::libnetease::clear_pending_set_cookies(reason);
+    state.set_cookies_locked(Some(cookies.to_string()));
+    let _ = save_cookies(cookies);
+}
+
+fn restore_refreshed_cookies(
+    state: &AppState,
+    before: &str,
+    reason: &str,
+    expected_session_epoch: u64,
+) -> bool {
+    let _auth = crate::state::lock_auth_commit();
+    if state.session_epoch() != expected_session_epoch
+        || SESSION_EXPIRED.load(Ordering::Relaxed)
+        || !has_auth_cookie(before)
+    {
+        crate::logger::log(
+            "info",
+            "auth",
+            &format!("{reason} restore skipped: session changed or expired"),
+        );
+        return false;
+    }
+    restore_cookie_state_locked(state, before, reason);
+    true
 }
 
 /// QR-login cookies do not always carry `MUSIC_R_U`, and NetEase rejects the
@@ -776,8 +985,8 @@ async fn refresh_web_session(
     state: &AppState,
     before: &str,
     epoch: u64,
-) -> Result<(String, bool), String> {
-    let request_epoch = crate::state::cookie_epoch();
+    request_epoch: u64,
+) -> Result<(String, bool), WebRefreshError> {
     let expected_account = state.account();
     let response = state
         .api
@@ -786,9 +995,20 @@ async fn refresh_web_session(
         .header(reqwest::header::REFERER, format!("{API_BASE}/"))
         .send()
         .await
-        .map_err(|e| format!("网页续期请求失败: {e}"))?;
+        .map_err(|e| WebRefreshError::Transient(format!("网页续期请求失败: {e}")))?;
+    if state.session_epoch() != epoch
+        || SESSION_EXPIRED.load(Ordering::Relaxed)
+        || crate::state::cookie_epoch() != request_epoch
+    {
+        return Err(WebRefreshError::Skipped(
+            "网页续期期间登录状态已变化".to_string(),
+        ));
+    }
     if !response.status().is_success() {
-        return Err(format!("网页续期返回 HTTP {}", response.status()));
+        return Err(WebRefreshError::Transient(format!(
+            "网页续期返回 HTTP {}",
+            response.status()
+        )));
     }
     let raw = response
         .headers()
@@ -809,10 +1029,39 @@ async fn refresh_web_session(
     let before_auth = crate::cookie_policy::auth_cookie_fingerprints(before);
     let candidate_auth = crate::cookie_policy::auth_cookie_fingerprints(&candidate_cookies);
     if candidate_auth == before_auth {
+        if state.session_epoch() != epoch
+            || SESSION_EXPIRED.load(Ordering::Relaxed)
+            || crate::state::cookie_epoch() != request_epoch
+        {
+            return Err(WebRefreshError::Skipped(
+                "网页续期期间登录状态已变化".to_string(),
+            ));
+        }
         crate::logger::log("info", "auth", "web refresh skipped: no auth cookie change");
         return Ok((before.to_string(), false));
     }
-    let found_account = fetch_account_quiet(state, &candidate_cookies).await?;
+    let found_account = match fetch_account_quiet(state, &candidate_cookies).await {
+        Ok(found) => found,
+        Err(error) => {
+            if state.session_epoch() != epoch
+                || SESSION_EXPIRED.load(Ordering::Relaxed)
+                || crate::state::cookie_epoch() != request_epoch
+            {
+                return Err(WebRefreshError::Skipped(
+                    "网页续期期间登录状态已变化".to_string(),
+                ));
+            }
+            return Err(WebRefreshError::Transient(error));
+        }
+    };
+    if state.session_epoch() != epoch
+        || SESSION_EXPIRED.load(Ordering::Relaxed)
+        || crate::state::cookie_epoch() != request_epoch
+    {
+        return Err(WebRefreshError::Skipped(
+            "网页续期期间登录状态已变化".to_string(),
+        ));
+    }
     if !web_refresh_is_success(
         before,
         &candidate_cookies,
@@ -833,30 +1082,6 @@ async fn refresh_web_session(
         );
         return Ok((before.to_string(), false));
     }
-    if state.session_epoch() != epoch {
-        return Err("网页续期期间登录状态已变化".to_string());
-    }
-    if !crate::libnetease::apply_filtered_response_cookies(&filtered, "web-refresh", request_epoch)
-    {
-        return Err("网页续期结果已过期".to_string());
-    }
-    let merge_epoch = crate::state::cookie_epoch();
-    if !state.merge_set_cookie(&filtered.kept, "web-refresh", merge_epoch) {
-        // A concurrent login/expire owns the state now; never roll it back.
-        return Err("网页续期合并期间登录状态已变化".to_string());
-    }
-    let stable_cookie_epoch = crate::state::cookie_epoch();
-    let after = current_cookies(state);
-    if state.session_epoch() != epoch || crate::state::cookie_epoch() != stable_cookie_epoch {
-        // Another auth rotation won; do not overwrite it with `before`.
-        return Err("网页续期期间 cookie 已变化".to_string());
-    }
-    if !has_auth_cookie(&after)
-        || crate::cookie_policy::auth_cookie_fingerprints(&after) == before_auth
-    {
-        rollback_refreshed_cookies(state, before);
-        return Ok((before.to_string(), false));
-    }
     crate::logger::log(
         "info",
         "auth",
@@ -865,21 +1090,21 @@ async fn refresh_web_session(
             before_auth, candidate_auth
         ),
     );
-    Ok((after, true))
+    Ok((candidate_cookies, true))
 }
 
 /// Renew the login token. Failures are classified so a network blip or a
 /// `bizCode=400` parameter problem never looks like a real logout.
 pub async fn refresh_session(state: &AppState) -> SessionRefresh {
+    let initial = current_cookies(state);
+    if !has_auth_cookie(&initial) {
+        crate::logger::log("debug", "auth", "refresh skipped: no auth cookie");
+        return SessionRefresh::NoCredentials;
+    }
     let Ok(_guard) = REFRESH_LOCK.try_lock() else {
         crate::logger::log("debug", "auth", "refresh skipped: already running");
         return SessionRefresh::Skipped;
     };
-    let before = current_cookies(state);
-    if !has_auth_cookie(&before) {
-        crate::logger::log("debug", "auth", "refresh skipped: no auth cookie");
-        return SessionRefresh::Skipped;
-    }
     let now = unix_seconds();
     let backoff_until = REFRESH_BACKOFF_UNTIL.load(Ordering::Relaxed);
     if REFRESH_FAILURES.load(Ordering::Relaxed) > 0 && backoff_until > now {
@@ -894,10 +1119,22 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
         );
         return SessionRefresh::Skipped;
     }
-    // Record the attempt before the network call: a rejected/transient
-    // refresh must not be retried every heartbeat.
-    mark_refresh_attempt();
-    let epoch = state.session_epoch();
+    let (before, epoch, request_epoch) = {
+        let _auth = crate::state::lock_auth_commit();
+        let before = current_cookies(state);
+        if !has_auth_cookie(&before) {
+            crate::logger::log("debug", "auth", "refresh skipped: no auth cookie");
+            return SessionRefresh::NoCredentials;
+        }
+        // Record the attempt before the network call: a rejected/transient
+        // refresh must not be retried every heartbeat.
+        mark_refresh_attempt();
+        (
+            before,
+            state.session_epoch(),
+            crate::state::cookie_epoch(),
+        )
+    };
     let has_music_r_u = has_cookie(&before, "MUSIC_R_U");
     crate::logger::log(
         "info",
@@ -916,29 +1153,37 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
             "auth",
             "refresh path=web-session reason=no-music-r-u",
         );
-        return match refresh_web_session(state, &before, epoch).await {
-            Ok((after, true)) => {
-                if state.session_epoch() != epoch {
-                    return SessionRefresh::Skipped;
+        return match refresh_web_session(state, &before, epoch, request_epoch).await {
+            Ok((after, true)) => match commit_refreshed_cookies(
+                state,
+                &after,
+                "refresh-web-ok",
+                epoch,
+                Some(request_epoch),
+            ) {
+                RefreshCommit::Skipped => {
+                    crate::logger::log(
+                        "info",
+                        "auth",
+                        "refresh path=web-session skipped: state changed",
+                    );
+                    SessionRefresh::Skipped
                 }
-                let persisted = persist_refreshed_cookies(state, &after, "refresh-web-ok", epoch);
-                if state.session_epoch() != epoch {
-                    return SessionRefresh::Skipped;
+                RefreshCommit::Committed { persisted } => {
+                    crate::logger::log(
+                        "info",
+                        "auth",
+                        &format!(
+                            "refresh ok path=web-session persisted={persisted} {}",
+                            cookie_summary(&after)
+                        ),
+                    );
+                    SessionRefresh::Ok {
+                        rotated: true,
+                        biz_code: None,
+                    }
                 }
-                reset_refresh_backoff();
-                crate::logger::log(
-                    "info",
-                    "auth",
-                    &format!(
-                        "refresh ok path=web-session persisted={persisted} {}",
-                        cookie_summary(&after)
-                    ),
-                );
-                SessionRefresh::Ok {
-                    rotated: true,
-                    biz_code: None,
-                }
-            }
+            },
             Ok((_after, false)) => {
                 note_refresh_failure("web-session-no-rotation");
                 SessionRefresh::Failed {
@@ -948,16 +1193,28 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
                 }
             }
             Err(error) => {
-                if state.session_epoch() != epoch || SESSION_EXPIRED.load(Ordering::Relaxed) {
-                    return SessionRefresh::Skipped;
+                let changed =
+                    state.session_epoch() != epoch || SESSION_EXPIRED.load(Ordering::Relaxed);
+                let detail = error.message().to_string();
+                match classify_web_refresh_error(error, changed) {
+                    SessionRefresh::Transient { message } => {
+                        note_refresh_failure("web-session-error");
+                        crate::logger::log(
+                            "warn",
+                            "auth",
+                            &format!("refresh path=web-session failed: {message}"),
+                        );
+                        SessionRefresh::Transient { message }
+                    }
+                    _ => {
+                        crate::logger::log(
+                            "info",
+                            "auth",
+                            &format!("refresh path=web-session skipped: {detail}"),
+                        );
+                        SessionRefresh::Skipped
+                    }
                 }
-                note_refresh_failure("web-session-error");
-                crate::logger::log(
-                    "warn",
-                    "auth",
-                    &format!("refresh path=web-session failed: {error}"),
-                );
-                SessionRefresh::Transient { message: error }
             }
         };
     }
@@ -1037,9 +1294,9 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
             if SESSION_EXPIRED.load(Ordering::Relaxed) {
                 return SessionRefresh::Skipped;
             }
-            crate::libnetease::set_cookies(&before);
-            crate::libnetease::clear_pending_set_cookies("refresh-unauthorized");
-            state.set_cookies(Some(before.clone()));
+            if !restore_refreshed_cookies(state, &before, "refresh-unauthorized", epoch) {
+                return SessionRefresh::Skipped;
+            }
             let account_check = fetch_account(state, &before).await;
             if state.session_epoch() != epoch {
                 crate::logger::log(
@@ -1051,6 +1308,20 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
             }
             match account_check {
                 Ok(Some(account)) => {
+                    let allowed = {
+                        let _auth = crate::state::lock_auth_commit();
+                        if state.session_epoch() != epoch
+                            || SESSION_EXPIRED.load(Ordering::Relaxed)
+                        {
+                            false
+                        } else {
+                            save_cached_account_locked(&account);
+                            true
+                        }
+                    };
+                    if !allowed {
+                        return SessionRefresh::Skipped;
+                    }
                     crate::logger::log(
                         "warn",
                         "auth",
@@ -1059,13 +1330,8 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
                             account.user_id
                         ),
                     );
-                    if state.session_epoch() != epoch {
-                        return SessionRefresh::Skipped;
-                    }
-                    save_cached_account(&account);
-                    return SessionRefresh::Failed {
-                        code: report.code,
-                        biz_code: report.biz_code,
+                    return SessionRefresh::Kept {
+                        account,
                         message: "refresh unauthorized but account valid".to_string(),
                     };
                 }
@@ -1085,6 +1351,11 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
                     };
                 }
                 Err(error) => {
+                    if state.session_epoch() != epoch
+                        || SESSION_EXPIRED.load(Ordering::Relaxed)
+                    {
+                        return SessionRefresh::Skipped;
+                    }
                     crate::logger::log(
                         "warn",
                         "auth",
@@ -1106,17 +1377,81 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
                 ),
             );
             // The token endpoint may still have rotated a cookie before
-            // rejecting the request. Persist that first, then try the web
-            // session refresh before entering the backoff.
-            let live = current_cookies(state);
-            if live != before && has_auth_cookie(&live) {
-                let persisted =
-                    persist_refreshed_cookies(state, &live, "refresh-rejected-rotation", epoch);
-                crate::logger::log(
-                    "info",
-                    "auth",
-                    &format!("refresh rejected but rotated cookies persisted={persisted}"),
-                );
+            // rejecting the request. Validate that candidate against the same
+            // account before persisting it; otherwise roll the live jar back.
+            let candidate = current_cookies(state);
+            if candidate != before && has_auth_cookie(&candidate) {
+                if state.session_epoch() != epoch
+                    || SESSION_EXPIRED.load(Ordering::Relaxed)
+                {
+                    return SessionRefresh::Skipped;
+                }
+                let expected_account = state.account();
+                let validated = fetch_account_quiet(state, &candidate).await;
+                if state.session_epoch() != epoch
+                    || SESSION_EXPIRED.load(Ordering::Relaxed)
+                {
+                    crate::logger::log(
+                        "info",
+                        "auth",
+                        "refresh rejected rotation discarded: session changed",
+                    );
+                    return SessionRefresh::Skipped;
+                }
+                if rotation_validation_matches(expected_account.as_ref(), &validated) {
+                    let outcome = {
+                        let _auth = crate::state::lock_auth_commit();
+                        if state.session_epoch() != epoch
+                            || SESSION_EXPIRED.load(Ordering::Relaxed)
+                        {
+                            RefreshCommit::Skipped
+                        } else {
+                            let persisted = persist_refreshed_cookies_locked(
+                                state,
+                                &candidate,
+                                "refresh-rejected-rotation",
+                                epoch,
+                            );
+                            RefreshCommit::Committed { persisted }
+                        }
+                    };
+                    match outcome {
+                        RefreshCommit::Skipped => return SessionRefresh::Skipped,
+                        RefreshCommit::Committed { persisted } => {
+                            crate::logger::log(
+                                "info",
+                                "auth",
+                                &format!(
+                                    "refresh rejected but validated rotated cookies persisted={persisted}"
+                                ),
+                            );
+                        }
+                    }
+                } else {
+                    let rolled_back = {
+                        let _auth = crate::state::lock_auth_commit();
+                        if state.session_epoch() != epoch
+                            || SESSION_EXPIRED.load(Ordering::Relaxed)
+                        {
+                            false
+                        } else {
+                            restore_cookie_state_locked(
+                                state,
+                                &before,
+                                "refresh-rejected-rollback",
+                            );
+                            true
+                        }
+                    };
+                    if !rolled_back {
+                        return SessionRefresh::Skipped;
+                    }
+                    crate::logger::log(
+                        "warn",
+                        "auth",
+                        "refresh rejected rotated cookies failed validation; restored previous cookies",
+                    );
+                }
             }
             let fallback = current_cookies(state);
             let fallback = if has_auth_cookie(&fallback) {
@@ -1124,43 +1459,64 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
             } else {
                 before.clone()
             };
-            match refresh_web_session(state, &fallback, epoch).await {
-                Ok((after, true)) => {
-                    if state.session_epoch() != epoch {
+            let web_request_epoch = crate::state::cookie_epoch();
+            match refresh_web_session(state, &fallback, epoch, web_request_epoch).await {
+                Ok((after, true)) => match commit_refreshed_cookies(
+                    state,
+                    &after,
+                    "refresh-web-ok",
+                    epoch,
+                    Some(web_request_epoch),
+                ) {
+                    RefreshCommit::Skipped => {
+                        crate::logger::log(
+                            "info",
+                            "auth",
+                            "refresh path=web-fallback skipped: state changed",
+                        );
                         return SessionRefresh::Skipped;
                     }
-                    let persisted =
-                        persist_refreshed_cookies(state, &after, "refresh-web-ok", epoch);
-                    if state.session_epoch() != epoch {
-                        return SessionRefresh::Skipped;
+                    RefreshCommit::Committed { persisted } => {
+                        crate::logger::log(
+                            "info",
+                            "auth",
+                            &format!(
+                                "refresh ok path=web-fallback persisted={persisted} {}",
+                                cookie_summary(&after)
+                            ),
+                        );
+                        return SessionRefresh::Ok {
+                            rotated: true,
+                            biz_code: None,
+                        };
                     }
-                    reset_refresh_backoff();
-                    crate::logger::log(
-                        "info",
-                        "auth",
-                        &format!(
-                            "refresh ok path=web-fallback persisted={persisted} {}",
-                            cookie_summary(&after)
-                        ),
-                    );
-                    return SessionRefresh::Ok {
-                        rotated: true,
-                        biz_code: None,
-                    };
-                }
+                },
                 Ok((_after, false)) => {
                     note_refresh_failure("token-rejected-web-unchanged");
                 }
                 Err(error) => {
-                    if state.session_epoch() != epoch || SESSION_EXPIRED.load(Ordering::Relaxed) {
-                        return SessionRefresh::Skipped;
+                    let changed = state.session_epoch() != epoch
+                        || SESSION_EXPIRED.load(Ordering::Relaxed);
+                    let detail = error.message().to_string();
+                    match classify_web_refresh_error(error, changed) {
+                        SessionRefresh::Transient { message } => {
+                            crate::logger::log(
+                                "warn",
+                                "auth",
+                                &format!("refresh path=web-fallback failed: {message}"),
+                            );
+                            note_refresh_failure("token-rejected-web-error");
+                            return SessionRefresh::Transient { message };
+                        }
+                        _ => {
+                            crate::logger::log(
+                                "info",
+                                "auth",
+                                &format!("refresh path=web-fallback skipped: {detail}"),
+                            );
+                            return SessionRefresh::Skipped;
+                        }
                     }
-                    crate::logger::log(
-                        "warn",
-                        "auth",
-                        &format!("refresh path=web-fallback failed: {error}"),
-                    );
-                    note_refresh_failure("token-rejected-web-error");
                 }
             }
             return SessionRefresh::Failed {
@@ -1205,33 +1561,30 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
         return SessionRefresh::Skipped;
     }
     let rotated = cookies != before;
-    if state.session_epoch() != epoch {
-        return SessionRefresh::Skipped;
-    }
-    SESSION_EXPIRED.store(false, Ordering::Relaxed);
-    // Keep the C jar, Rust mirror and DPAPI file on the same verified value.
-    // Discard pending lines from the previous cookie epoch first.
-    let persisted = persist_refreshed_cookies(state, &cookies, "refresh-ok", epoch);
-    if state.session_epoch() != epoch {
-        return SessionRefresh::Skipped;
-    }
-    reset_refresh_backoff();
-    crate::logger::log(
-        "info",
-        "auth",
-        &format!(
-            "refresh ok persisted={persisted} rotated={rotated} {}",
-            cookie_summary(&cookies)
-        ),
-    );
-    crate::logger::log(
-        "info",
-        "auth",
-        &format!("refresh outcome persisted={persisted}"),
-    );
-    SessionRefresh::Ok {
-        rotated,
-        biz_code: report.biz_code,
+    match commit_refreshed_cookies(state, &cookies, "refresh-ok", epoch, None) {
+        RefreshCommit::Skipped => {
+            crate::logger::log("info", "auth", "refresh success discarded: state changed");
+            SessionRefresh::Skipped
+        }
+        RefreshCommit::Committed { persisted } => {
+            crate::logger::log(
+                "info",
+                "auth",
+                &format!(
+                    "refresh ok persisted={persisted} rotated={rotated} {}",
+                    cookie_summary(&cookies)
+                ),
+            );
+            crate::logger::log(
+                "info",
+                "auth",
+                &format!("refresh outcome persisted={persisted}"),
+            );
+            SessionRefresh::Ok {
+                rotated,
+                biz_code: report.biz_code,
+            }
+        }
     }
 }
 
@@ -1308,9 +1661,214 @@ pub async fn verify_session(state: &AppState) -> Result<Option<Account>, String>
     }
 }
 
+fn live_cookies_or(state: &AppState, fallback: &str) -> String {
+    let live = current_cookies(state);
+    if live.trim().is_empty() {
+        fallback.to_string()
+    } else {
+        live
+    }
+}
+
+/// Install an account that was verified after an await point. The caller must
+/// not write any state before the session epoch and expiry flag are re-checked
+/// here.
+fn install_recovered_account(
+    state: &AppState,
+    epoch: u64,
+    account: Account,
+    fallback_cookies: &str,
+) -> bool {
+    let _auth = crate::state::lock_auth_commit();
+    let live = live_cookies_or(state, fallback_cookies);
+    if !recovery_write_allowed(
+        state.session_epoch(),
+        epoch,
+        SESSION_EXPIRED.load(Ordering::Relaxed),
+        has_auth_cookie(&live),
+    ) {
+        crate::logger::log(
+            "info",
+            "auth",
+            "recovered account discarded: session changed, expired, or no auth cookie",
+        );
+        return false;
+    }
+    save_cached_account_locked(&account);
+    if state.account().as_ref() == Some(&account) {
+        return true;
+    }
+    // Re-check immediately before bumping the session epoch so a concurrent
+    // login/expire cannot be overwritten by this recovery.
+    let live = live_cookies_or(state, fallback_cookies);
+    if !recovery_write_allowed(
+        state.session_epoch(),
+        epoch,
+        SESSION_EXPIRED.load(Ordering::Relaxed),
+        has_auth_cookie(&live),
+    ) {
+        crate::logger::log(
+            "info",
+            "auth",
+            "recovered account discarded: session changed before install",
+        );
+        return false;
+    }
+    state.set_session_locked(Some(live), Some(account));
+    // The startup UI may already have reported Unknown; ask the main timer
+    // to re-apply the recovered account once.
+    SESSION_REVIVED.store(true, Ordering::Relaxed);
+    true
+}
+
+fn expire_if_current(state: &AppState, expected_epoch: u64) -> bool {
+    let _auth = crate::state::lock_auth_commit();
+    if state.session_epoch() != expected_epoch || SESSION_EXPIRED.load(Ordering::Relaxed) {
+        return false;
+    }
+    expire_session_locked(state, expected_epoch)
+}
+
+/// Shared null-account handling for both the recovery and steady-state
+/// heartbeat paths: try one refresh, then classify whether the session was
+/// recovered, kept offline, or confirmed dead. All awaits happen before any
+/// session write, and every write is guarded by the captured epoch.
+async fn refresh_after_null_account(
+    state: &AppState,
+    epoch: u64,
+    fallback_cookies: &str,
+    context: &str,
+) {
+    crate::logger::log(
+        "warn",
+        "auth",
+        &format!("{context}: account=null; attempting refresh"),
+    );
+    let refresh = refresh_session(state).await;
+    if state.session_epoch() != epoch || SESSION_EXPIRED.load(Ordering::Relaxed) {
+        return;
+    }
+    match refresh {
+        SessionRefresh::Ok { rotated, biz_code } => {
+            crate::logger::log(
+                "info",
+                "auth",
+                &format!("session refresh ok rotated={rotated} bizCode={biz_code:?}"),
+            );
+            match verify_session(state).await {
+                Ok(Some(account)) => {
+                    let user_id = account.user_id.clone();
+                    if install_recovered_account(state, epoch, account, fallback_cookies) {
+                        crate::logger::log(
+                            "info",
+                            "auth",
+                            &format!("session recovered user_id={user_id}"),
+                        );
+                    }
+                }
+                Ok(None) => {
+                    if state.session_epoch() != epoch {
+                        return;
+                    }
+                    crate::logger::log(
+                        "warn",
+                        "auth",
+                        "session still invalid after refresh; clearing credentials",
+                    );
+                    let _ = expire_if_current(state, epoch);
+                }
+                Err(error) => crate::logger::log(
+                    "warn",
+                    "auth",
+                    &format!("session verify after refresh failed: {error}"),
+                ),
+            }
+        }
+        SessionRefresh::Kept { account, message } => {
+            crate::logger::log(
+                "info",
+                "auth",
+                &format!("session refresh kept credentials: {message}"),
+            );
+            if install_recovered_account(state, epoch, account, fallback_cookies) {
+                crate::logger::log("info", "auth", "session kept after refresh");
+            }
+        }
+        SessionRefresh::Unauthorized {
+            code,
+            biz_code,
+            message,
+        } => {
+            crate::logger::log(
+                "warn",
+                "auth",
+                &format!(
+                    "session expired (refresh unauthorized code={code} bizCode={biz_code:?} message={message})"
+                ),
+            );
+            let _ = expire_if_current(state, epoch);
+        }
+        outcome => match null_account_outcome(&outcome) {
+            NullAccountOutcome::Offline => match &outcome {
+                SessionRefresh::Transient { message } => {
+                    crate::logger::log(
+                        "warn",
+                        "auth",
+                        &format!("session check failed (transient): {message}"),
+                    );
+                }
+                SessionRefresh::Skipped => {
+                    crate::logger::log(
+                        "info",
+                        "auth",
+                        "session check skipped (refresh busy/backoff); keeping credentials",
+                    );
+                }
+                _ => {}
+            },
+            NullAccountOutcome::LoggedOut => {
+                if let SessionRefresh::Failed {
+                    code,
+                    biz_code,
+                    message,
+                } = &outcome
+                {
+                    crate::logger::log(
+                        "warn",
+                        "auth",
+                        &format!(
+                            "session check failed (refresh rejected code={code} bizCode={biz_code:?} message={message})"
+                        ),
+                    );
+                }
+                if matches!(&outcome, SessionRefresh::NoCredentials) {
+                    crate::logger::log(
+                        "info",
+                        "auth",
+                        "heartbeat account=null with no auth cookie; clearing credentials",
+                    );
+                }
+                crate::logger::log(
+                    "warn",
+                    "auth",
+                    "heartbeat account=null and refresh made no progress; clearing credentials",
+                );
+                if !expire_if_current(state, epoch) {
+                    crate::logger::log(
+                        "info",
+                        "auth",
+                        "expire skipped: session changed or already expired",
+                    );
+                }
+            }
+        },
+    }
+}
+
 /// Heartbeat entry point: verify the account and refresh when due. A completed
-/// account check with no profile is a definite logout (same rule as Cirro's
-/// session model); only a transport error leaves the session untouched.
+/// account check with no profile is not logged out while a refresh is merely
+/// skipped or transient; only an explicit rejection or a refresh that still
+/// leaves the account null clears credentials.
 pub async fn maintain_session(state: &AppState) {
     // Do not race the startup restore: it is already checking the same
     // cookies, and an uncoordinated set_session would invalidate its epoch.
@@ -1332,32 +1890,30 @@ pub async fn maintain_session(state: &AppState) {
     if state.account().is_none() {
         let cookies = current_cookies(state);
         if !has_auth_cookie(&cookies) {
+            crate::logger::log("debug", "auth", "heartbeat recovery skipped: no auth cookie");
             return;
         }
         match fetch_account(state, &cookies).await {
             Ok(Some(account)) => {
-                save_cached_account(&account);
-                let live = current_cookies(state);
-                let kept = if live.trim().is_empty() {
-                    cookies
-                } else {
-                    live
-                };
-                state.set_session(Some(kept), Some(account));
-                // The startup UI may already have reported Unknown; ask the
-                // main timer to re-apply the recovered account once.
-                SESSION_REVIVED.store(true, Ordering::Relaxed);
+                if state.session_epoch() != epoch {
+                    crate::logger::log(
+                        "info",
+                        "auth",
+                        "offline restore account discarded: session changed",
+                    );
+                    return;
+                }
+                let user_id = account.user_id.clone();
+                if install_recovered_account(state, epoch, account, &cookies) {
+                    crate::logger::log(
+                        "info",
+                        "auth",
+                        &format!("offline restore recovered user_id={user_id}"),
+                    );
+                }
             }
             Ok(None) => {
-                // The account check completed and said there is no profile.
-                // Keeping a cached login here would play VIP tracks as a guest
-                // while the UI still shows a logged-in account.
-                crate::logger::log(
-                    "warn",
-                    "auth",
-                    "heartbeat account=null during recovery; clearing credentials",
-                );
-                expire_session(state, epoch);
+                refresh_after_null_account(state, epoch, &cookies, "heartbeat recovery").await;
             }
             Err(error) => {
                 crate::logger::log(
@@ -1380,9 +1936,15 @@ pub async fn maintain_session(state: &AppState) {
             }
             let current_id = state.account().map(|account| account.user_id);
             if current_id.as_deref() != Some(account.user_id.as_str()) {
-                save_cached_account(&account);
-                state.set_session(Some(current_cookies(state)), Some(account.clone()));
-                SESSION_REVIVED.store(true, Ordering::Relaxed);
+                let cookies = current_cookies(state);
+                let user_id = account.user_id.clone();
+                if install_recovered_account(state, epoch, account.clone(), &cookies) {
+                    crate::logger::log(
+                        "info",
+                        "auth",
+                        &format!("heartbeat account refreshed user_id={user_id}"),
+                    );
+                }
             }
             crate::logger::log(
                 "debug",
@@ -1395,100 +1957,8 @@ pub async fn maintain_session(state: &AppState) {
             if state.session_epoch() != epoch {
                 return;
             }
-            // A completed account check with no profile is authoritative: the
-            // cookie is no longer a login. Try one refresh, which may still
-            // rotate a valid token; only a failed request may keep the session.
-            crate::logger::log("warn", "auth", "heartbeat account=null; attempting refresh");
-            let refresh = refresh_session(state).await;
-            if state.session_epoch() != epoch {
-                return;
-            }
-            match refresh {
-                SessionRefresh::Ok { rotated, biz_code } => {
-                    crate::logger::log(
-                        "info",
-                        "auth",
-                        &format!("session refresh ok rotated={rotated} bizCode={biz_code:?}"),
-                    );
-                    match verify_session(state).await {
-                        Ok(Some(account)) => {
-                            crate::logger::log(
-                                "info",
-                                "auth",
-                                &format!("session recovered user_id={}", account.user_id),
-                            );
-                            save_cached_account(&account);
-                            let live = current_cookies(state);
-                            state.set_session(Some(live), Some(account));
-                            SESSION_REVIVED.store(true, Ordering::Relaxed);
-                        }
-                        Ok(None) => {
-                            crate::logger::log(
-                                "warn",
-                                "auth",
-                                "session still invalid after refresh; clearing credentials",
-                            );
-                            expire_session(state, epoch);
-                        }
-                        Err(error) => crate::logger::log(
-                            "warn",
-                            "auth",
-                            &format!("session verify after refresh failed: {error}"),
-                        ),
-                    }
-                }
-                SessionRefresh::Unauthorized {
-                    code,
-                    biz_code,
-                    message,
-                } => {
-                    crate::logger::log(
-                        "warn",
-                        "auth",
-                        &format!(
-                            "session expired (refresh unauthorized code={code} bizCode={biz_code:?} message={message})"
-                        ),
-                    );
-                    if !SESSION_EXPIRED.load(Ordering::Relaxed) {
-                        expire_session(state, epoch);
-                    }
-                }
-                outcome => match null_account_outcome(&outcome) {
-                    NullAccountOutcome::Offline => {
-                        // Only a transport error keeps the cached session for a
-                        // later retry; the account check itself said null.
-                        if let SessionRefresh::Transient { message } = &outcome {
-                            crate::logger::log(
-                                "warn",
-                                "auth",
-                                &format!("session check failed (transient): {message}"),
-                            );
-                        }
-                    }
-                    NullAccountOutcome::LoggedOut => {
-                        if let SessionRefresh::Failed {
-                            code,
-                            biz_code,
-                            message,
-                        } = &outcome
-                        {
-                            crate::logger::log(
-                                "warn",
-                                "auth",
-                                &format!(
-                                    "session check failed (refresh rejected code={code} bizCode={biz_code:?} message={message})"
-                                ),
-                            );
-                        }
-                        crate::logger::log(
-                            "warn",
-                            "auth",
-                            "heartbeat account=null and refresh made no progress; clearing credentials",
-                        );
-                        expire_session(state, epoch);
-                    }
-                },
-            }
+            let cookies = current_cookies(state);
+            refresh_after_null_account(state, epoch, &cookies, "heartbeat").await;
         }
         Err(error) => {
             crate::logger::log(
@@ -1574,6 +2044,12 @@ fn expire_allowed(current_epoch: u64, expected_epoch: u64) -> bool {
 /// account check. If a QR/import/refresh established a new session while that
 /// check was in flight, this stale result must not clear it.
 pub fn expire_session(state: &AppState, expected_epoch: u64) -> bool {
+    let _auth = crate::state::lock_auth_commit();
+    expire_session_locked(state, expected_epoch)
+}
+
+/// Caller must hold `state::lock_auth_commit()`.
+fn expire_session_locked(state: &AppState, expected_epoch: u64) -> bool {
     if !expire_allowed(state.session_epoch(), expected_epoch) {
         crate::logger::log(
             "info",
@@ -1589,13 +2065,14 @@ pub fn expire_session(state: &AppState, expected_epoch: u64) -> bool {
     // clearing so a pending-Set-Cookie flush that already took a batch cannot
     // resurrect the dead session.
     SESSION_EXPIRED.store(true, Ordering::Relaxed);
-    crate::state::begin_cookie_session(false);
+    crate::state::set_persistence_allowed(false);
+    crate::state::begin_cookie_session_locked(false);
     crate::libnetease::clear_pending_set_cookies("session-expired");
     let _ = clear_cookies();
-    clear_cached_account();
+    clear_cached_account_locked();
     crate::libnetease::clear_cookies();
     let _ = fs::remove_file(refresh_marker_path());
-    state.set_session(None, None);
+    state.set_session_locked(None, None);
     crate::logger::log(
         "warn",
         "auth",
@@ -1604,6 +2081,44 @@ pub fn expire_session(state: &AppState, expected_epoch: u64) -> bool {
         ),
     );
     true
+}
+
+/// Decide the status to report after attempting to expire the session.
+/// `expire_session` bumps the session epoch itself when it succeeds, so the
+/// old captured epoch must never be compared again afterwards; a rejected
+/// expire means a newer login already owns the state.
+fn status_after_expire_attempt(
+    expire_succeeded: bool,
+    live_account: Option<Account>,
+    live_cookies: Option<&str>,
+    expired_flag: bool,
+) -> SessionStatus {
+    if expire_succeeded && expired_flag {
+        return SessionStatus::LoggedOut;
+    }
+    resolve_status_after_race(live_account, live_cookies, expired_flag)
+}
+
+/// Expire the session if the expected epoch still owns it, then report the
+/// live state instead of blindly returning LoggedOut. This keeps a concurrent
+/// new login from being overwritten by a stale expiry result.
+fn expire_then_status(state: &AppState, expected_epoch: u64) -> SessionStatus {
+    let expired = expire_session(state, expected_epoch);
+    if !expired {
+        crate::logger::log(
+            "info",
+            "auth",
+            "expire skipped: session changed; re-reading current session",
+        );
+    }
+    let live = current_cookies(state);
+    let account = state.account();
+    status_after_expire_attempt(
+        expired,
+        account,
+        Some(live.as_str()),
+        SESSION_EXPIRED.load(Ordering::Relaxed),
+    )
 }
 
 /// Redacted text for the settings-page "copy login diagnostics" action.
@@ -1660,7 +2175,8 @@ pub async fn recover_account(state: &AppState) -> Option<Account> {
     }
     let epoch = state.session_epoch();
     let account = fetch_account_with_retry(state, &cookies).await?;
-    if state.session_epoch() != epoch {
+    let _auth = crate::state::lock_auth_commit();
+    if state.session_epoch() != epoch || SESSION_EXPIRED.load(Ordering::Relaxed) {
         crate::logger::log(
             "info",
             "auth",
@@ -1668,7 +2184,6 @@ pub async fn recover_account(state: &AppState) -> Option<Account> {
         );
         return None;
     }
-    save_cached_account(&account);
     // The account lookup may have rotated cookies through Set-Cookie. Keep the
     // live C jar as the source so the Rust mirror and DPAPI stay consistent.
     let live = current_cookies(state);
@@ -1677,15 +2192,34 @@ pub async fn recover_account(state: &AppState) -> Option<Account> {
     } else {
         live
     };
-    state.set_session(Some(kept), Some(account.clone()));
+    if !has_auth_cookie(&kept) {
+        crate::logger::log(
+            "info",
+            "auth",
+            "account recovery discarded: no auth cookie",
+        );
+        return None;
+    }
+    state.set_session_locked(Some(kept), Some(account.clone()));
+    save_cached_account_locked(&account);
     Some(account)
 }
 
 pub async fn qr_login_poll(state: &AppState, key: String) -> Result<QrPoll, String> {
     let _guard = state.qr_poll_lock.lock().await;
+    let (epoch, request_epoch, request_authenticated, base_cookies) = {
+        let _auth = crate::state::lock_auth_commit();
+        let base = current_cookies(state);
+        (
+            state.session_epoch(),
+            crate::state::cookie_epoch(),
+            has_auth_cookie(&base),
+            base,
+        )
+    };
     let key_for_call = key.clone();
-    let (code, body) =
-        tokio::task::spawn_blocking(move || crate::libnetease::qr_check(&key_for_call))
+    let (code, body, captured_set_cookies) =
+        tokio::task::spawn_blocking(move || crate::libnetease::qr_check_capture(&key_for_call))
             .await
             .map_err(|e| format!("登录线程失败: {e}"))??;
     let json: Value = serde_json::from_str(&body).map_err(|e| format!("登录状态格式异常: {e}"))?;
@@ -1697,89 +2231,175 @@ pub async fn qr_login_poll(state: &AppState, key: String) -> Result<QrPoll, Stri
     );
 
     if code == 803 {
-        let epoch = state.session_epoch();
-        // The QR success response sometimes carries the cookie jar in its
-        // body instead of Set-Cookie headers. Merge that fallback first.
-        if let Some(body_cookie) = json
-            .get("cookie")
-            .or_else(|| json.pointer("/data/cookie"))
-            .and_then(Value::as_str)
-        {
-            if !body_cookie.trim().is_empty() {
-                crate::libnetease::merge_cookies(body_cookie);
-            }
-        }
-        let mut cookies = crate::libnetease::cookie_header();
-        if !has_auth_cookie(&cookies) {
-            return Err(
-                "扫码成功，但未获取到 MUSIC_U/MUSIC_R_U/MUSIC_A 登录凭证，请重试".to_string(),
-            );
-        }
-        if !has_csrf_cookie(&cookies) {
-            cookies = refresh_session_cookies(&state, &cookies).await;
-            crate::libnetease::set_cookies(&cookies);
-            if !has_csrf_cookie(&cookies) {
-                return Err("登录成功，但未获取到 __csrf，请重试".to_string());
-            }
-        }
-        // Persist the verified cookies before the profile lookup: the login
-        // itself has succeeded even if the profile endpoint is down.
-        let _ = save_cookies(&cookies);
-        let account = fetch_account_with_retry(&state, &cookies)
-            .await
-            .or_else(|| account_from_json(&json))
-            .or_else(load_cached_account)
-            .unwrap_or_else(|| Account {
-                user_id: String::new(),
-                nickname: "网易云用户".to_string(),
-                avatar_url: String::new(),
-            });
         if state.session_epoch() != epoch {
+            crate::logger::log(
+                "info",
+                "auth",
+                "qr login discarded: session changed before candidate build",
+            );
             return Ok(QrPoll {
                 code,
                 message: "登录状态已变化，请重新扫码".to_string(),
                 account: None,
             });
         }
-        let live = crate::libnetease::cookie_header();
-        if has_auth_cookie(&live) {
-            cookies = live;
-        }
-        crate::libnetease::set_cookies(&cookies);
-        crate::libnetease::clear_pending_set_cookies("login-ok");
-        let _ = save_cookies(&cookies);
-        mark_refresh_attempt();
-        SESSION_EXPIRED.store(false, Ordering::Relaxed);
-        reset_refresh_backoff();
-        if account.user_id.is_empty() {
-            clear_cached_account();
-            crate::logger::log(
-                "warn",
-                "auth",
-                "login cookies saved but profile lookup failed; using placeholder profile",
-            );
+        let filtered = if captured_set_cookies.trim().is_empty() {
+            crate::cookie_policy::FilteredSetCookies::default()
         } else {
-            save_cached_account(&account);
+            crate::libnetease::filter_response_set_cookies(
+                &captured_set_cookies,
+                "/weapi/login/qrcode/client/login",
+                request_authenticated,
+                request_epoch,
+            )
+        };
+        let base = crate::libnetease::cookie_header();
+        let base = if base.trim().is_empty() {
+            base_cookies
+        } else {
+            base
+        };
+        let mut jar = crate::cookie_policy::cookie_map(&base);
+        crate::cookie_policy::merge_set_cookie_lines(&mut jar, &filtered.kept);
+        // The QR success response sometimes carries the cookie jar in its body
+        // instead of Set-Cookie headers. Merge it into the local candidate
+        // only; the live jar is written during the commit below.
+        if let Some(body_cookie) = json
+            .get("cookie")
+            .or_else(|| json.pointer("/data/cookie"))
+            .and_then(Value::as_str)
+        {
+            if !body_cookie.trim().is_empty() {
+                crate::cookie_policy::merge_cookie_header_into(&mut jar, body_cookie);
+            }
         }
-        crate::logger::log(
-            "info",
-            "auth",
-            &format!(
-                "login ok user_id={} {}",
-                if account.user_id.is_empty() {
-                    "-"
+        let mut cookies = cookie_header(&jar);
+        if !has_auth_cookie(&cookies) {
+            return Err(
+                "扫码成功，但未获取到 MUSIC_U/MUSIC_R_U/MUSIC_A 登录凭证，请重试".to_string(),
+            );
+        }
+        if !has_csrf_cookie(&cookies) {
+            cookies = refresh_session_cookies(state, &cookies).await;
+            if state.session_epoch() != epoch {
+                crate::logger::log(
+                    "info",
+                    "auth",
+                    "qr login discarded: session changed during csrf refresh",
+                );
+                return Ok(QrPoll {
+                    code,
+                    message: "登录状态已变化，请重新扫码".to_string(),
+                    account: None,
+                });
+            }
+            if !has_csrf_cookie(&cookies) {
+                return Err("登录成功，但未获取到 __csrf，请重试".to_string());
+            }
+        }
+        let account = fetch_account_with_retry_quiet(state, &cookies)
+            .await
+            .or_else(|| account_from_json(&json))
+            .unwrap_or_else(|| Account {
+                user_id: String::new(),
+                nickname: "网易云用户".to_string(),
+                avatar_url: String::new(),
+            });
+        if state.session_epoch() != epoch {
+            crate::logger::log(
+                "info",
+                "auth",
+                "qr login discarded: session changed before commit",
+            );
+            return Ok(QrPoll {
+                code,
+                message: "登录状态已变化，请重新扫码".to_string(),
+                account: None,
+            });
+        }
+        let committed_account = {
+            let _auth = crate::state::lock_auth_commit();
+            if state.session_epoch() != epoch {
+                None
+            } else {
+                // Bump epoch/auth before the jar/mirror/DPAPI writes so every
+                // in-flight guest response is discarded once committed.
+                crate::state::begin_cookie_session_locked(true);
+                crate::libnetease::set_cookies(&cookies);
+                crate::libnetease::clear_pending_set_cookies("login-ok");
+                let live = crate::libnetease::cookie_header();
+                let persisted = if live.trim().is_empty() {
+                    cookies
                 } else {
-                    account.user_id.as_str()
-                },
-                cookie_summary(&cookies)
-            ),
-        );
-        state.set_session(Some(cookies), Some(account.clone()));
+                    live
+                };
+                state.set_session_locked(Some(persisted.clone()), Some(account.clone()));
+                let _ = save_cookies(&persisted);
+                if account.user_id.is_empty() {
+                    clear_cached_account_locked();
+                    crate::logger::log(
+                        "warn",
+                        "auth",
+                        "login cookies saved but profile lookup failed; using placeholder profile",
+                    );
+                } else {
+                    save_cached_account_locked(&account);
+                }
+                mark_refresh_attempt();
+                SESSION_EXPIRED.store(false, Ordering::Relaxed);
+                reset_refresh_backoff();
+                crate::logger::log(
+                    "info",
+                    "auth",
+                    &format!(
+                        "login ok user_id={} {}",
+                        if account.user_id.is_empty() {
+                            "-"
+                        } else {
+                            account.user_id.as_str()
+                        },
+                        cookie_summary(&persisted)
+                    ),
+                );
+                Some(account)
+            }
+        };
+        let Some(account) = committed_account else {
+            return Ok(QrPoll {
+                code,
+                message: "登录状态已变化，请重新扫码".to_string(),
+                account: None,
+            });
+        };
         return Ok(QrPoll {
             code,
             message: "登录成功，正在同步你的音乐库".to_string(),
             account: Some(account),
         });
+    }
+
+    if !captured_set_cookies.trim().is_empty() && state.session_epoch() == epoch {
+        let filtered = crate::libnetease::filter_response_set_cookies(
+            &captured_set_cookies,
+            "/weapi/login/qrcode/client/login",
+            request_authenticated,
+            request_epoch,
+        );
+        let _auth = crate::state::lock_auth_commit();
+        if crate::libnetease::apply_filtered_response_cookies_locked(
+            &filtered,
+            "/weapi/login/qrcode/client/login",
+            request_epoch,
+        ) {
+            let merge_epoch = crate::state::cookie_epoch();
+            if state.merge_set_cookie_locked(
+                &filtered.kept,
+                "/weapi/login/qrcode/client/login",
+                merge_epoch,
+            ) {
+                persist_state_cookies_locked(state);
+            }
+        }
     }
 
     Ok(QrPoll {
@@ -1794,23 +2414,24 @@ pub async fn import_cookie(state: &AppState, cookie: String) -> Result<Account, 
     let epoch = state.session_epoch();
     let mut cookies = normalize_cookie_input(&cookie)?;
     if !has_csrf_cookie(&cookies) {
-        cookies = refresh_session_cookies(&state, &cookies).await;
+        cookies = refresh_session_cookies(state, &cookies).await;
+        if state.session_epoch() != epoch {
+            return Err("登录状态已变化，请重试".to_string());
+        }
     }
     if !has_auth_cookie(&cookies) || !has_csrf_cookie(&cookies) {
         return Err("凭证已失效，或不是有效的网易云网页版 Cookie".to_string());
     }
-    let account = fetch_account_with_retry(&state, &cookies)
+    let account = fetch_account_with_retry_quiet(state, &cookies)
         .await
         .ok_or_else(|| "凭证已失效，或不是有效的网易云网页版 Cookie".to_string())?;
+    let _auth = crate::state::lock_auth_commit();
     if state.session_epoch() != epoch {
         return Err("登录状态已变化，请重试".to_string());
     }
-    let live = crate::libnetease::cookie_header();
-    if has_auth_cookie(&live) {
-        cookies = live;
-    }
-    // Persistence may be unavailable on non-Windows dev builds; the session
-    // still works in memory rather than making the import fail outright.
+    // Never fall back to whatever auth cookie was already in the live jar:
+    // the validated candidate is the only session this import may install.
+    crate::state::begin_cookie_session_locked(true);
     crate::libnetease::set_cookies(&cookies);
     crate::libnetease::clear_pending_set_cookies("import-ok");
     // Save the live jar, not the normalized input: it carries the generated
@@ -1822,7 +2443,9 @@ pub async fn import_cookie(state: &AppState, cookie: String) -> Result<Account, 
     } else {
         jar_cookies
     };
+    state.set_session_locked(Some(persisted.clone()), Some(account.clone()));
     let _ = save_cookies(&persisted);
+    save_cached_account_locked(&account);
     mark_refresh_attempt();
     SESSION_EXPIRED.store(false, Ordering::Relaxed);
     reset_refresh_backoff();
@@ -1835,8 +2458,6 @@ pub async fn import_cookie(state: &AppState, cookie: String) -> Result<Account, 
             cookie_summary(&persisted)
         ),
     );
-    state.set_session(Some(persisted), Some(account.clone()));
-    save_cached_account(&account);
     Ok(account)
 }
 
@@ -1854,9 +2475,13 @@ pub async fn auth_status(state: &AppState) -> SessionStatus {
         return SessionStatus::LoggedIn(account);
     }
 
+    let initial_epoch = state.session_epoch();
     let Some(cookies) = load_cookies() else {
         crate::logger::log("info", "auth", "restore none: no saved credentials");
-        return SessionStatus::LoggedOut;
+        if cleanup_logged_out_if_current(state, initial_epoch) {
+            return SessionStatus::LoggedOut;
+        }
+        return status_after_session_change(state);
     };
     crate::logger::log(
         "info",
@@ -1867,9 +2492,15 @@ pub async fn auth_status(state: &AppState) -> SessionStatus {
     // token is stale but the renewal token is still good, the recovery
     // refresh below can use it. Mirror it into the Rust jar too so late
     // anonymous responses are classified against this authenticated session.
-    crate::libnetease::set_cookies(&cookies);
-    state.set_cookies(Some(cookies.clone()));
-    let epoch = state.session_epoch();
+    let epoch = {
+        let _auth = crate::state::lock_auth_commit();
+        if state.session_epoch() != initial_epoch {
+            return status_after_session_change(state);
+        }
+        state.set_cookies_locked(Some(cookies.clone()));
+        crate::libnetease::set_cookies(&cookies);
+        state.session_epoch()
+    };
     let mut fetched: Result<Option<Account>, String> = Ok(None);
     let mut saw_null = false;
     let mut last_error = None;
@@ -1944,7 +2575,7 @@ pub async fn auth_status(state: &AppState) -> SessionStatus {
                         if state.session_epoch() != epoch {
                             return status_after_session_change(state);
                         }
-                        return offline_status(state, refreshed);
+                        return offline_status(state, refreshed, epoch);
                     }
                     // The token endpoint says the session is healthy but the
                     // account endpoint still returns null: this is a real
@@ -1954,19 +2585,36 @@ pub async fn auth_status(state: &AppState) -> SessionStatus {
                         "auth",
                         "restore still invalid after successful refresh",
                     );
-                    expire_session(state, epoch);
-                    return SessionStatus::LoggedOut;
+                    return expire_then_status(state, epoch);
+                }
+                SessionRefresh::Kept { account, message } => {
+                    // An independent account check proved the cookies are still
+                    // valid even though the token refresh was rejected.
+                    crate::logger::log(
+                        "info",
+                        "auth",
+                        &format!("restore kept valid session: {message}"),
+                    );
+                    let live = current_cookies(state);
+                    let kept = if live.trim().is_empty() {
+                        cookies.clone()
+                    } else {
+                        live
+                    };
+                    return finish_restore(state, kept, account, epoch);
                 }
                 SessionRefresh::Unauthorized { .. } => {
                     // refresh_session already performed the epoch-guarded
-                    // expire after the independent account check.
-                    return SessionStatus::LoggedOut;
+                    // expire after the independent account check. Re-read the
+                    // live state so a login that replaced the expired session
+                    // is not overwritten with LoggedOut.
+                    return status_after_session_change(state);
                 }
                 outcome => match null_account_outcome(&outcome) {
                     NullAccountOutcome::Offline => {
-                        // Only a failed request (network/timeout) may keep the
-                        // cookie for the next launch. A successful account check
-                        // that returned null is a definite logout.
+                        // A transport error or an inconclusive skip keeps the
+                        // cookie for a later retry; only confirmed dead
+                        // credentials are cleared.
                         if state.session_epoch() != epoch {
                             return status_after_session_change(state);
                         }
@@ -1976,7 +2624,7 @@ pub async fn auth_status(state: &AppState) -> SessionStatus {
                         } else {
                             live
                         };
-                        return offline_status(state, kept);
+                        return offline_status(state, kept, epoch);
                     }
                     NullAccountOutcome::LoggedOut => {
                         if state.session_epoch() != epoch {
@@ -1987,14 +2635,15 @@ pub async fn auth_status(state: &AppState) -> SessionStatus {
                             "auth",
                             "restore account=null and no renewed session; clearing credentials",
                         );
-                        expire_session(state, epoch);
-                        return SessionStatus::LoggedOut;
+                        return expire_then_status(state, epoch);
                     }
                 },
             }
         }
-        clear_cached_account();
-        return SessionStatus::LoggedOut;
+        if cleanup_logged_out_if_current(state, epoch) {
+            return SessionStatus::LoggedOut;
+        }
+        return status_after_session_change(state);
     }
 
     let outcome = Err(last_error.unwrap_or_else(|| "读取账号信息失败".to_string()));
@@ -2002,22 +2651,44 @@ pub async fn auth_status(state: &AppState) -> SessionStatus {
         return status_after_session_change(state);
     }
     match classify_restore_outcome(true, &outcome) {
-        SessionStatus::Offline(account) => {
+        SessionStatus::Offline(_) => {
             let live = current_cookies(state);
             let kept = if live.trim().is_empty() {
                 cookies
             } else {
                 live
             };
-            if let Some(account) = &account {
-                state.set_session(Some(kept), Some(account.clone()));
-            } else {
-                state.set_cookies(Some(kept));
-            }
-            SessionStatus::Offline(account)
+            offline_status(state, kept, epoch)
         }
         other => other,
     }
+}
+
+/// Clear a confirmed logged-out session's local credentials/cache without
+/// marking `SESSION_EXPIRED` (the user did not hit an explicit expiry).
+fn cleanup_logged_out_if_current(state: &AppState, expected_epoch: u64) -> bool {
+    let _auth = crate::state::lock_auth_commit();
+    if state.session_epoch() != expected_epoch {
+        crate::logger::log(
+            "info",
+            "auth",
+            "logged-out cleanup discarded: session changed",
+        );
+        return false;
+    }
+    crate::state::set_persistence_allowed(false);
+    crate::state::begin_cookie_session_locked(false);
+    crate::libnetease::clear_pending_set_cookies("logged-out");
+    let _ = clear_cookies();
+    crate::libnetease::clear_cookies();
+    clear_cached_account_locked();
+    state.clear_logged_out_state_locked();
+    crate::logger::log(
+        "info",
+        "auth",
+        "logged-out cleanup cleared DPAPI credentials, C cookie jar and account cache",
+    );
+    true
 }
 
 fn finish_restore(
@@ -2026,12 +2697,11 @@ fn finish_restore(
     account: Account,
     epoch: u64,
 ) -> SessionStatus {
+    let _auth = crate::state::lock_auth_commit();
     if state.session_epoch() != epoch {
         crate::logger::log("info", "auth", "restore discarded: session changed");
         return status_after_session_change(state);
     }
-    SESSION_EXPIRED.store(false, Ordering::Relaxed);
-    reset_refresh_backoff();
     // Save the live jar, not the file contents: the C layer may have added a
     // stable sDeviceId (notably for sessions imported before that was fixed).
     let jar_cookies = crate::libnetease::cookie_header();
@@ -2040,10 +2710,21 @@ fn finish_restore(
     } else {
         jar_cookies
     };
+    if !has_auth_cookie(&persisted) {
+        crate::logger::log(
+            "info",
+            "auth",
+            "restore discarded: no auth cookie in restored jar",
+        );
+        return status_after_session_change(state);
+    }
+    SESSION_EXPIRED.store(false, Ordering::Relaxed);
+    reset_refresh_backoff();
+    state.set_session_locked(Some(persisted.clone()), Some(account.clone()));
     crate::libnetease::set_cookies(&persisted);
     crate::libnetease::clear_pending_set_cookies("restore-ok");
     let _ = save_cookies(&persisted);
-    save_cached_account(&account);
+    save_cached_account_locked(&account);
     crate::logger::log(
         "info",
         "auth",
@@ -2053,12 +2734,21 @@ fn finish_restore(
             cookie_summary(&persisted)
         ),
     );
-    state.set_session(Some(persisted), Some(account.clone()));
     SessionStatus::LoggedIn(account)
 }
 
-fn offline_status(state: &AppState, cookies: String) -> SessionStatus {
+fn offline_status(state: &AppState, cookies: String, expected_epoch: u64) -> SessionStatus {
+    let _auth = crate::state::lock_auth_commit();
+    if state.session_epoch() != expected_epoch || SESSION_EXPIRED.load(Ordering::Relaxed) {
+        crate::logger::log(
+            "info",
+            "auth",
+            "offline restore discarded: session changed or expired",
+        );
+        return status_after_session_change(state);
+    }
     let cached = load_cached_account();
+    state.set_cookies_locked(Some(cookies.clone()));
     crate::libnetease::set_cookies(&cookies);
     crate::libnetease::clear_pending_set_cookies("offline");
     if let Some(account) = &cached {
@@ -2070,37 +2760,45 @@ fn offline_status(state: &AppState, cookies: String) -> SessionStatus {
                 account.user_id
             ),
         );
-        state.set_session(Some(cookies), Some(account.clone()));
+        state.set_session_locked(Some(cookies), Some(account.clone()));
     } else {
         crate::logger::log(
             "warn",
             "auth",
             "restore network error; keeping credentials for retry",
         );
-        state.set_cookies(Some(cookies));
     }
     SessionStatus::Offline(cached)
 }
 
-pub async fn logout(state: &AppState) -> Result<(), String> {
-    // Clear the in-memory session first so a failed file deletion can never
-    // leave the app half-logged-in.
-    let file_result = clear_cookies();
-    clear_cached_account();
-    let _ = fs::remove_file(refresh_marker_path());
+fn logout_locked(state: &AppState) -> Result<(), String> {
+    let _auth = crate::state::lock_auth_commit();
+    // Stop persistence and invalidate the cookie epoch before clearing so any
+    // in-flight response or pending flush is discarded and the exit flush
+    // cannot write the logged-out cookies back to DPAPI.
+    crate::state::set_persistence_allowed(false);
+    crate::state::begin_cookie_session_locked(false);
     crate::libnetease::clear_pending_set_cookies("logout");
+    let file_result = clear_cookies();
+    clear_cached_account_locked();
+    let _ = fs::remove_file(refresh_marker_path());
     crate::libnetease::clear_cookies();
-    state.set_session(None, None);
+    state.set_session_locked(None, None);
     SESSION_EXPIRED.store(false, Ordering::Relaxed);
     reset_refresh_backoff();
     crate::logger::log("info", "auth", "logout completed");
     file_result
 }
 
+pub async fn logout(state: &AppState) -> Result<(), String> {
+    logout_locked(state)
+}
+
 /// Persist the live C jar without needing an `AppState`. Used on shutdown so a
 /// rotation in the last 15-second flush window is not lost.
 pub fn persist_live_cookies() {
-    if SESSION_EXPIRED.load(Ordering::Relaxed) {
+    let _auth = crate::state::lock_auth_commit();
+    if !crate::state::persistence_allowed() || SESSION_EXPIRED.load(Ordering::Relaxed) {
         return;
     }
     let jar = crate::libnetease::cookie_header();
@@ -2114,7 +2812,13 @@ pub fn persist_live_cookies() {
 /// is the single authoritative copy for the DPAPI file; the Rust jar remains
 /// a mirror for direct requests and diagnostics.
 pub fn persist_state_cookies(state: &AppState) {
-    if SESSION_EXPIRED.load(Ordering::Relaxed) || state.account().is_none() {
+    let _auth = crate::state::lock_auth_commit();
+    persist_state_cookies_locked(state);
+}
+
+/// Caller must hold `state::lock_auth_commit()`.
+pub(crate) fn persist_state_cookies_locked(state: &AppState) {
+    if !crate::state::persistence_allowed() || SESSION_EXPIRED.load(Ordering::Relaxed) {
         return;
     }
     let live = crate::libnetease::cookie_header();
@@ -2133,10 +2837,12 @@ pub fn persist_state_cookies(state: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::{
-        account_response_error, classify_refresh, classify_restore_outcome, cookie_summary,
-        expire_allowed, has_cookie, normalize_cookie_input, null_account_outcome,
-        refresh_backoff_secs, resolve_status_after_race, web_refresh_is_success,
-        NullAccountOutcome, RefreshClass, SessionRefresh, SessionStatus,
+        classify_account_payload, classify_refresh, classify_restore_outcome,
+        classify_web_refresh_error, cookie_summary, expire_allowed, has_cookie,
+        normalize_cookie_input, null_account_outcome, recovery_write_allowed,
+        refresh_backoff_secs, resolve_status_after_race, rotation_validation_matches,
+        should_clear_session_expired, status_after_expire_attempt, web_refresh_is_success,
+        NullAccountOutcome, RefreshClass, SessionRefresh, SessionStatus, WebRefreshError,
     };
     use crate::state::Account;
     use serde_json::json;
@@ -2302,20 +3008,101 @@ mod tests {
     #[test]
     fn account_business_errors_are_not_the_same_as_logged_out() {
         assert_eq!(
-            account_response_error(&json!({"code": 200, "profile": null})),
-            None
+            classify_account_payload(200, &json!({"code": 200, "profile": null})),
+            Ok(None)
         );
         assert_eq!(
-            account_response_error(&json!({"code": 301, "msg": "需要登录"})),
-            None
+            classify_account_payload(200, &json!({"code": 301, "msg": "需要登录"})),
+            Ok(None)
         );
-        let error = account_response_error(&json!({
-            "code": -460,
-            "message": "网络环境风险"
-        }))
-        .expect("risk control must be a request error");
+        let error = classify_account_payload(
+            200,
+            &json!({
+                "code": -460,
+                "message": "网络环境风险"
+            }),
+        )
+        .expect_err("risk control must be a request error");
         assert!(error.contains("网络环境风险"));
         assert!(error.contains("-460"));
+    }
+
+    #[test]
+    fn account_payload_requires_http_success_and_valid_code() {
+        let profile = json!({
+            "code": 200,
+            "profile": {"userId": 42, "nickname": "tester", "avatarUrl": "a"}
+        });
+        let account = classify_account_payload(200, &profile).unwrap().unwrap();
+        assert_eq!(account.user_id, "42");
+        assert_eq!(account.nickname, "tester");
+
+        // Numeric code strings are accepted defensively.
+        let string_code = json!({
+            "code": "200",
+            "profile": {"userId": "43", "nickname": "s"}
+        });
+        assert_eq!(
+            classify_account_payload(200, &string_code)
+                .unwrap()
+                .unwrap()
+                .user_id,
+            "43"
+        );
+        let spaced_code = json!({"code": " 200 ", "profile": {"userId": "44"}});
+        assert_eq!(
+            classify_account_payload(200, &spaced_code)
+                .unwrap()
+                .unwrap()
+                .user_id,
+            "44"
+        );
+        assert_eq!(
+            classify_account_payload(200, &json!({"code": 0, "profile": null})),
+            Ok(None)
+        );
+
+        // Missing, empty or non-integer codes must never be treated as success.
+        for payload in [
+            json!({"profile": {"userId": "1"}}),
+            json!({"code": null}),
+            json!({"code": ""}),
+            json!({"code": "abc"}),
+            json!({"code": 200.5}),
+            json!({"code": true}),
+        ] {
+            assert!(
+                classify_account_payload(200, &payload).is_err(),
+                "must reject payload: {payload}"
+            );
+        }
+        // Non-2xx HTTP is an error even when the JSON looks valid.
+        assert!(classify_account_payload(500, &profile).is_err());
+        assert!(classify_account_payload(302, &profile).is_err());
+    }
+
+    #[test]
+    fn rejected_refresh_rotation_requires_same_valid_account() {
+        let expected = account();
+        let other = Account {
+            user_id: "99".to_string(),
+            ..expected.clone()
+        };
+        assert!(rotation_validation_matches(
+            Some(&expected),
+            &Ok(Some(account()))
+        ));
+        assert!(!rotation_validation_matches(
+            Some(&expected),
+            &Ok(Some(other.clone()))
+        ));
+        assert!(rotation_validation_matches(None, &Ok(Some(account()))));
+        assert!(!rotation_validation_matches(Some(&expected), &Ok(None)));
+        assert!(!rotation_validation_matches(
+            Some(&expected),
+            &Err("timeout".to_string())
+        ));
+        assert!(!rotation_validation_matches(None, &Ok(None)));
     }
 
     #[test]
@@ -2327,15 +3114,34 @@ mod tests {
     }
 
     #[test]
-    fn null_account_only_stays_offline_on_a_transport_error() {
+    fn null_account_keeps_session_for_inconclusive_refresh_results() {
         assert_eq!(
             null_account_outcome(&SessionRefresh::Transient {
                 message: "timeout".to_string()
             }),
             NullAccountOutcome::Offline
         );
+        // A skipped refresh (lock busy / backoff / epoch race) is not proof
+        // that the credentials are invalid.
         assert_eq!(
             null_account_outcome(&SessionRefresh::Skipped),
+            NullAccountOutcome::Offline
+        );
+        // An independent account check proved the credentials are still valid.
+        assert_eq!(
+            null_account_outcome(&SessionRefresh::Kept {
+                account: account(),
+                message: "refresh unauthorized but account valid".to_string(),
+            }),
+            NullAccountOutcome::Offline
+        );
+    }
+
+    #[test]
+    fn null_account_logs_out_only_when_credentials_are_confirmed_dead() {
+        // No auth cookie at all means there is nothing to keep offline.
+        assert_eq!(
+            null_account_outcome(&SessionRefresh::NoCredentials),
             NullAccountOutcome::LoggedOut
         );
         assert_eq!(
@@ -2361,6 +3167,85 @@ mod tests {
             }),
             NullAccountOutcome::LoggedOut
         );
+    }
+
+    #[test]
+    fn web_refresh_errors_are_transient_unless_the_session_changed() {
+        assert!(matches!(
+            classify_web_refresh_error(
+                WebRefreshError::Transient("timeout".to_string()),
+                false
+            ),
+            SessionRefresh::Transient { message } if message == "timeout"
+        ));
+        assert!(matches!(
+            classify_web_refresh_error(
+                WebRefreshError::Transient("网页续期返回 HTTP 502".to_string()),
+                false
+            ),
+            SessionRefresh::Transient { .. }
+        ));
+        assert!(matches!(
+            classify_web_refresh_error(
+                WebRefreshError::Transient("timeout".to_string()),
+                true
+            ),
+            SessionRefresh::Skipped
+        ));
+        assert!(matches!(
+            classify_web_refresh_error(
+                WebRefreshError::Skipped("epoch changed".to_string()),
+                false
+            ),
+            SessionRefresh::Skipped
+        ));
+    }
+
+    #[test]
+    fn recovered_account_write_requires_current_session_and_auth_cookie() {
+        assert!(recovery_write_allowed(7, 7, false, true));
+        assert!(!recovery_write_allowed(8, 7, false, true));
+        assert!(!recovery_write_allowed(7, 7, true, true));
+        assert!(!recovery_write_allowed(7, 7, false, false));
+    }
+
+    #[test]
+    fn web_refresh_success_only_clears_expiry_for_the_same_session() {
+        assert!(should_clear_session_expired(7, 7, true));
+        assert!(!should_clear_session_expired(8, 7, true));
+        assert!(!should_clear_session_expired(7, 7, false));
+    }
+
+    #[test]
+    fn expire_result_does_not_overwrite_a_concurrent_new_login() {
+        let cookies = Some("MUSIC_U=secret; __csrf=csrf");
+        // Successful expire: the live session is gone and the expiry flag is
+        // set, so the result is LoggedOut.
+        assert!(matches!(
+            status_after_expire_attempt(true, None, None, true),
+            SessionStatus::LoggedOut
+        ));
+        // A new login replaced the session after expire: report LoggedIn.
+        assert!(matches!(
+            status_after_expire_attempt(true, Some(account()), cookies, false),
+            SessionStatus::LoggedIn(ref account) if account.user_id == "42"
+        ));
+        // expire_session returned false because the epoch already changed to
+        // a new login: report the live session, never LoggedOut.
+        assert!(matches!(
+            status_after_expire_attempt(false, Some(account()), cookies, false),
+            SessionStatus::LoggedIn(ref account) if account.user_id == "42"
+        ));
+        // A half-installed new login with only an auth cookie stays Unknown.
+        assert!(matches!(
+            status_after_expire_attempt(false, None, cookies, false),
+            SessionStatus::Unknown
+        ));
+        // Without an auth cookie there is nothing to keep logged in.
+        assert!(matches!(
+            status_after_expire_attempt(false, Some(account()), Some("__csrf=only"), false),
+            SessionStatus::LoggedOut
+        ));
     }
 
     #[test]

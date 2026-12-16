@@ -4,26 +4,25 @@
 //! objects live on their own thread; the UI only sends metadata updates and
 //! polls an atomic for play/pause/next/previous button presses.
 
+use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::Mutex;
 #[cfg(windows)]
 use std::time::Duration;
 
-const CMD_TOGGLE: u8 = 1;
-const CMD_NEXT: u8 = 2;
-const CMD_PREVIOUS: u8 = 3;
-const NO_SEEK: u32 = u32::MAX;
+const COMMAND_QUEUE_CAPACITY: usize = 32;
 
-static COMMAND: AtomicU8 = AtomicU8::new(0);
-static SEEK_MS: AtomicU32 = AtomicU32::new(NO_SEEK);
-
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MediaCommand {
     Toggle,
     Next,
     Previous,
     Seek(f32),
 }
+
+/// Bounded FIFO of media commands. `clear()` empties it so a logout cannot
+/// replay a button press from the previous session.
+static COMMANDS: Mutex<VecDeque<MediaCommand>> = Mutex::new(VecDeque::new());
 
 pub fn start() {
     imp::start();
@@ -49,6 +48,9 @@ pub fn update_position(position: f32, duration: f32) {
 }
 
 pub fn clear() {
+    if let Ok(mut queue) = COMMANDS.lock() {
+        queue.clear();
+    }
     imp::clear();
 }
 
@@ -57,15 +59,18 @@ pub fn copy_text(text: &str) -> bool {
 }
 
 pub fn take_command() -> Option<MediaCommand> {
-    let seek = SEEK_MS.swap(NO_SEEK, Ordering::Relaxed);
-    if seek != NO_SEEK {
-        return Some(MediaCommand::Seek(seek as f32 / 1000.0));
-    }
-    match COMMAND.swap(0, Ordering::Relaxed) {
-        CMD_TOGGLE => Some(MediaCommand::Toggle),
-        CMD_NEXT => Some(MediaCommand::Next),
-        CMD_PREVIOUS => Some(MediaCommand::Previous),
-        _ => None,
+    COMMANDS.lock().ok().and_then(|mut queue| queue.pop_front())
+}
+
+/// System handlers (taskbar buttons, SMTC buttons, seek requests) can fire
+/// several times between UI timer ticks; keep them in arrival order instead of
+/// overwriting a single command slot.
+fn push_command(command: MediaCommand) {
+    if let Ok(mut queue) = COMMANDS.lock() {
+        while queue.len() >= COMMAND_QUEUE_CAPACITY {
+            queue.pop_front();
+        }
+        queue.push_back(command);
     }
 }
 
@@ -554,13 +559,13 @@ mod imp {
             if code == THBN_CLICKED {
                 crate::logger::log("info", "media", &format!("taskbar button clicked id={id}"));
                 let command = match id {
-                    1 => Some(CMD_PREVIOUS),
-                    2 => Some(CMD_TOGGLE),
-                    3 => Some(CMD_NEXT),
+                    1 => Some(MediaCommand::Previous),
+                    2 => Some(MediaCommand::Toggle),
+                    3 => Some(MediaCommand::Next),
                     _ => None,
                 };
                 if let Some(command) = command {
-                    COMMAND.store(command, Ordering::Relaxed);
+                    push_command(command);
                 }
             }
         }
@@ -715,13 +720,13 @@ mod imp {
             if let Ok(args) = args.ok() {
                 if let Ok(button) = args.Button() {
                     let command = match button.0 {
-                        0 | 1 => Some(CMD_TOGGLE), // Play / Pause
-                        6 => Some(CMD_NEXT),
-                        7 => Some(CMD_PREVIOUS),
+                        0 | 1 => Some(MediaCommand::Toggle), // Play / Pause
+                        6 => Some(MediaCommand::Next),
+                        7 => Some(MediaCommand::Previous),
                         _ => None,
                     };
                     if let Some(command) = command {
-                        COMMAND.store(command, Ordering::Relaxed);
+                        push_command(command);
                     }
                 }
             }
@@ -742,7 +747,7 @@ mod imp {
             if let Ok(args) = args.ok() {
                 if let Ok(position) = args.RequestedPlaybackPosition() {
                     let millis = (position.Duration / 10_000).max(0).min(u32::MAX as i64);
-                    SEEK_MS.store(millis as u32, Ordering::Relaxed);
+                    push_command(MediaCommand::Seek(millis as f32 / 1000.0));
                 }
             }
             Ok(())
@@ -880,5 +885,40 @@ mod imp {
             return;
         };
         let _ = updater.SetThumbnail(&reference);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_queue_preserves_order_stays_bounded_and_clears() {
+        clear();
+        push_command(MediaCommand::Toggle);
+        push_command(MediaCommand::Next);
+        push_command(MediaCommand::Seek(12.5));
+        assert_eq!(take_command(), Some(MediaCommand::Toggle));
+        assert_eq!(take_command(), Some(MediaCommand::Next));
+        assert_eq!(take_command(), Some(MediaCommand::Seek(12.5)));
+        assert_eq!(take_command(), None);
+
+        for _ in 0..(COMMAND_QUEUE_CAPACITY + 5) {
+            push_command(MediaCommand::Next);
+        }
+        push_command(MediaCommand::Previous);
+        let mut drained = Vec::new();
+        while let Some(command) = take_command() {
+            drained.push(command);
+        }
+        assert_eq!(drained.len(), COMMAND_QUEUE_CAPACITY);
+        assert!(drained[..drained.len() - 1]
+            .iter()
+            .all(|command| *command == MediaCommand::Next));
+        assert_eq!(*drained.last().unwrap(), MediaCommand::Previous);
+
+        push_command(MediaCommand::Toggle);
+        clear();
+        assert_eq!(take_command(), None);
     }
 }

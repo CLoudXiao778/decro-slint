@@ -1244,7 +1244,10 @@ export component AppWindow inherits Window {
     in-out property <length> search-scroll-y: 0px;
     in-out property <length> recent-scroll-y: 0px;
     in-out property <length> recommend-scroll-y: 0px;
+    in-out property <length> explore-scroll-y: 0px;
     in-out property <length> detail-scroll-y: 0px;
+    // Page that opened recent/recommend so their back arrows return there.
+    property <string> subpage-origin: "home";
     in-out property <bool> workspace-hidden;
 
     // Ambient wash, pre-rendered in Rust so scrolling does not evaluate
@@ -1299,6 +1302,8 @@ export component AppWindow inherits Window {
                             root.back-detail();
                         } else if root.page == "search" && root.search-has-origin {
                             root.back-search();
+                        } else if root.page == "recent" || root.page == "recommend" {
+                            root.nav(root.subpage-origin);
                         } else if root.page != "home" {
                             root.nav("home");
                         }
@@ -1540,7 +1545,7 @@ export component AppWindow inherits Window {
                                 if root.recommend-all.length > 10 : PillButton {
                                     label: "更多";
                                     width: 64px;
-                                    clicked => { root.nav("recommend"); }
+                                    clicked => { root.subpage-origin = "home"; root.nav("recommend"); }
                                 }
                             }
                             Flickable {
@@ -1579,7 +1584,7 @@ export component AppWindow inherits Window {
                                 cross-axis-alignment: center;
                                 Text { text: "最近播放"; color: Theme.text; font-size: 20px; font-weight: 700; }
                                 Rectangle { horizontal-stretch: 1; }
-                                PillButton { label: "查看全部"; width: 80px; clicked => { root.nav("recent"); } }
+                                PillButton { label: "查看全部"; width: 80px; clicked => { root.subpage-origin = "home"; root.nav("recent"); } }
                             }
                             Flickable {
                                 height: 236px;
@@ -1598,6 +1603,7 @@ export component AppWindow inherits Window {
 
                 if root.page == "explore" : ScrollView {
                     vertical-stretch: 1;
+                    content-y <=> root.explore-scroll-y;
                     VerticalLayout {
                         padding: 30px;
                         padding-bottom: 140px;
@@ -1632,7 +1638,7 @@ export component AppWindow inherits Window {
                                 cross-axis-alignment: center;
                                 Text { text: "最近播放"; color: Theme.text; font-size: 20px; font-weight: 700; }
                                 Rectangle { horizontal-stretch: 1; }
-                                PillButton { label: "查看全部"; width: 80px; clicked => { root.nav("recent"); } }
+                                PillButton { label: "查看全部"; width: 80px; clicked => { root.subpage-origin = "explore"; root.nav("recent"); } }
                             }
                             Flickable {
                                 height: 236px;
@@ -1657,7 +1663,7 @@ export component AppWindow inherits Window {
                                 if root.recommend-all.length > 10 : PillButton {
                                     label: "更多";
                                     width: 64px;
-                                    clicked => { root.nav("recommend"); }
+                                    clicked => { root.subpage-origin = "explore"; root.nav("recommend"); }
                                 }
                             }
                             Flickable {
@@ -2065,7 +2071,7 @@ export component AppWindow inherits Window {
                                 height: 38px;
                                 border-radius: 19px;
                                 background: Theme.overlay;
-                                clicked => { root.nav("home"); }
+                                clicked => { root.nav(root.subpage-origin); }
                             }
                             Text { text: "最近播放"; color: Theme.text; font-size: 34px; font-weight: 700; }
                             Rectangle { horizontal-stretch: 1; }
@@ -2103,7 +2109,7 @@ export component AppWindow inherits Window {
                                 height: 38px;
                                 border-radius: 19px;
                                 background: Theme.overlay;
-                                clicked => { root.nav("home"); }
+                                clicked => { root.nav(root.subpage-origin); }
                             }
                             Text { text: "推荐歌单"; color: Theme.text; font-size: 34px; font-weight: 700; }
                             Rectangle { horizontal-stretch: 1; }

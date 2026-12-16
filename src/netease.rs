@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use crate::state::{AppState, API_BASE};
@@ -223,22 +222,14 @@ async fn get_json(state: &AppState, path: &str, query: &[(&str, String)]) -> Res
     if !response.status().is_success() {
         return Err(format!("网易云接口返回 HTTP {}", response.status()));
     }
-    // Cap the body before parsing so a runaway/gzip-bombed response cannot
-    // grow the process without bound.
-    const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
-    if response
-        .content_length()
-        .is_some_and(|len| len > MAX_RESPONSE_BYTES)
-    {
-        return Err("网易云响应过大".to_string());
-    }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|e| format!("网易云响应读取失败: {e}"))?;
-    if bytes.len() as u64 > MAX_RESPONSE_BYTES {
-        return Err("网易云响应过大".to_string());
-    }
+    // Cap the streamed body before parsing so a runaway/gzip-bombed response
+    // cannot grow the process without bound.
+    const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+    let bytes = match crate::libnetease::read_response_limited(response, MAX_RESPONSE_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(error) if error == "response too large" => return Err("网易云响应过大".to_string()),
+        Err(error) => return Err(format!("网易云响应读取失败: {error}")),
+    };
     let json: Value =
         serde_json::from_slice(&bytes).map_err(|e| format!("网易云响应格式异常: {e}"))?;
     check_code(&json, path)?;
@@ -696,8 +687,26 @@ fn push_playlist_unique(
     playlist: PlaylistDto,
 ) {
     let name = playlist.name.trim().to_string();
-    if ids.insert(playlist.id.clone()) && names.insert(name) {
-        list.push(playlist);
+    if ids.contains(&playlist.id) || names.contains(&name) {
+        return;
+    }
+    ids.insert(playlist.id.clone());
+    names.insert(name);
+    list.push(playlist);
+}
+
+fn retain_playlists_with_sets(
+    list: &mut Vec<PlaylistDto>,
+    ids: &mut std::collections::HashSet<String>,
+    names: &mut std::collections::HashSet<String>,
+    predicate: impl FnMut(&PlaylistDto) -> bool,
+) {
+    list.retain(predicate);
+    ids.clear();
+    names.clear();
+    for playlist in list.iter() {
+        ids.insert(playlist.id.clone());
+        names.insert(playlist.name.trim().to_string());
     }
 }
 
@@ -710,6 +719,26 @@ fn is_official_radar(playlist: &PlaylistDto) -> bool {
 /// user playlist with hundreds of tracks must never become the hero card.
 fn is_plausible_radar(playlist: &PlaylistDto) -> bool {
     playlist.track_count <= 200
+}
+
+/// Only an official, plausibly sized playlist may use the fixed
+/// "欧美私人雷达" slot, regardless of whether it came from search, random
+/// playlists, or daily recommendations.
+fn is_allowed_europe_radar(playlist: &PlaylistDto) -> bool {
+    !playlist.name.contains("欧美私人雷达")
+        || (is_official_radar(playlist) && is_plausible_radar(playlist))
+}
+
+fn promote_europe_radar_first(list: &mut Vec<PlaylistDto>) {
+    if let Some(index) = list
+        .iter()
+        .position(|playlist| playlist.name.contains("欧美私人雷达"))
+    {
+        if index > 0 {
+            let fixed = list.remove(index);
+            list.insert(0, fixed);
+        }
+    }
 }
 
 fn clean_search_name(name: &str) -> String {
@@ -815,6 +844,9 @@ pub async fn home_feed(state: &AppState) -> Result<HomeFeed, String> {
             push_playlist_unique(&mut list, &mut ids, &mut names, fixed);
         }
         for playlist in random_playlists().await {
+            if !is_allowed_europe_radar(&playlist) {
+                continue;
+            }
             push_playlist_unique(&mut list, &mut ids, &mut names, playlist);
         }
 
@@ -915,57 +947,40 @@ pub async fn home_feed(state: &AppState) -> Result<HomeFeed, String> {
             .cloned()
         {
             // A search result with the same name but a user creator must not
-            // occupy the fixed first slot.
-            list.retain(|playlist| {
-                !(playlist.name.contains("欧美私人雷达") && !is_official_radar(playlist))
-            });
+            // occupy the fixed first slot. Rebuild the dedupe sets so the
+            // removed playlist cannot block the official fixed entry by name.
+            retain_playlists_with_sets(&mut list, &mut ids, &mut names, is_allowed_europe_radar);
             push_playlist_unique(&mut list, &mut ids, &mut names, fixed);
         }
 
         if list.len() < 10 {
             for playlist in daily_playlists {
-                if playlist.name.contains("欧美私人雷达") && !is_plausible_radar(&playlist) {
+                if !is_allowed_europe_radar(&playlist) {
                     continue;
                 }
                 push_playlist_unique(&mut list, &mut ids, &mut names, playlist);
             }
         }
 
-        // Never allow a same-named user playlist with hundreds of tracks to
-        // occupy the fixed "欧美私人雷达" slot.
-        list.retain(|playlist| {
-            !(playlist.name.contains("欧美私人雷达") && !is_plausible_radar(playlist))
-        });
-        if let Some(index) = list
-            .iter()
-            .position(|playlist| playlist.name.contains("欧美私人雷达"))
-        {
-            if index > 0 {
-                let fixed = list.remove(index);
-                list.insert(0, fixed);
-            }
-        }
+        // Never allow a same-named user playlist to occupy the fixed
+        // "欧美私人雷达" slot; keep the dedupe sets in sync with removals.
+        retain_playlists_with_sets(&mut list, &mut ids, &mut names, is_allowed_europe_radar);
+        promote_europe_radar_first(&mut list);
 
         // Never let a user-created playlist named "私人雷达" appear in the
         // shelf or the "more" list; the hero is shown separately.
         if let Some(feature) = &feature {
             let feature_name = feature.name.trim().to_string();
-            list.retain(|playlist| {
+            retain_playlists_with_sets(&mut list, &mut ids, &mut names, |playlist| {
                 playlist.id != feature.id && playlist.name.trim() != feature_name
             });
         }
-        list.retain(|playlist| playlist.name.trim() != "私人雷达");
+        retain_playlists_with_sets(&mut list, &mut ids, &mut names, |playlist| {
+            playlist.name.trim() != "私人雷达"
+        });
 
         list.truncate(30);
-        if let Some(index) = list
-            .iter()
-            .position(|playlist| playlist.name.contains("欧美私人雷达"))
-        {
-            if index > 0 {
-                let fixed = list.remove(index);
-                list.insert(0, fixed);
-            }
-        }
+        promote_europe_radar_first(&mut list);
 
         if list.is_empty() && feature.is_none() {
             return Err("推荐歌单：没有获取到歌单".to_string());
@@ -1280,26 +1295,135 @@ pub async fn album_page(id: String) -> Result<AlbumPageData, String> {
     })
 }
 
+const USER_PLAYLIST_PAGE_SIZE: usize = 100;
+const USER_PLAYLIST_MAX_PAGES: usize = 100;
+
+fn playlist_page_more(value: &Value) -> Option<bool> {
+    let flag = value
+        .get("more")
+        .or_else(|| value.pointer("/result/more"))?;
+    match flag {
+        Value::Bool(flag) => Some(*flag),
+        Value::Number(number) => number
+            .as_i64()
+            .map(|value| value != 0)
+            .or_else(|| number.as_u64().map(|value| value != 0))
+            .or_else(|| number.as_f64().map(|value| value != 0.0)),
+        _ => None,
+    }
+}
+
+fn should_fetch_next_playlist_page(
+    more: Option<bool>,
+    page_len: usize,
+    page_size: usize,
+) -> bool {
+    if page_len == 0 || page_size == 0 {
+        return false;
+    }
+    match more {
+        Some(more) => more,
+        None => page_len >= page_size,
+    }
+}
+
+struct UserPlaylistPager {
+    offset: usize,
+    pages_fetched: usize,
+    done: bool,
+    playlists: Vec<PlaylistDto>,
+    seen_ids: std::collections::HashSet<String>,
+}
+
+impl UserPlaylistPager {
+    fn new() -> Self {
+        Self {
+            offset: 0,
+            pages_fetched: 0,
+            done: false,
+            playlists: Vec::new(),
+            seen_ids: std::collections::HashSet::new(),
+        }
+    }
+
+    fn next_offset(&self) -> Option<usize> {
+        (!self.done).then_some(self.offset)
+    }
+
+    fn accept_page(&mut self, result: Result<Value, String>) -> Result<(), String> {
+        let value = result?;
+        let page_len = value
+            .get("playlist")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        let more = playlist_page_more(&value);
+        self.pages_fetched = self.pages_fetched.saturating_add(1);
+        let mut added = 0usize;
+        for playlist in playlists_from(value.get("playlist")) {
+            if self.seen_ids.insert(playlist.id.clone()) {
+                self.playlists.push(playlist);
+                added += 1;
+            }
+        }
+        if page_len == 0 || added == 0 {
+            self.done = true;
+            return Ok(());
+        }
+        self.offset = self.offset.saturating_add(page_len);
+        if self.pages_fetched >= USER_PLAYLIST_MAX_PAGES
+            || !should_fetch_next_playlist_page(more, page_len, USER_PLAYLIST_PAGE_SIZE)
+        {
+            self.done = true;
+        }
+        Ok(())
+    }
+
+    fn into_playlists(self) -> Vec<PlaylistDto> {
+        self.playlists
+    }
+}
+
+async fn fetch_user_playlists_page(
+    state: &AppState,
+    uid: &str,
+    offset: usize,
+) -> Result<Value, String> {
+    let query = [
+        ("uid", uid.to_string()),
+        ("limit", USER_PLAYLIST_PAGE_SIZE.to_string()),
+        ("offset", offset.to_string()),
+    ];
+    get_json(state, "/api/user/playlist", &query).await
+}
+
+async fn fetch_all_user_playlists(
+    state: &AppState,
+    uid: &str,
+) -> Result<Vec<PlaylistDto>, String> {
+    let mut pager = UserPlaylistPager::new();
+    while let Some(offset) = pager.next_offset() {
+        let page = fetch_user_playlists_page(state, uid, offset).await;
+        pager.accept_page(page)?;
+    }
+    Ok(pager.into_playlists())
+}
+
 pub async fn library_data(state: &AppState) -> Result<LibraryData, String> {
     let account = state
         .account()
         .ok_or_else(|| "请先登录网易云".to_string())?;
     let uid = account.user_id;
 
-    let playlists_query = [
-        ("uid", uid.clone()),
-        ("limit", "100".to_string()),
-        ("offset", "0".to_string()),
-    ];
     let (playlists_result, recent_result) = tokio::join!(
-        get_json(state, "/api/user/playlist", &playlists_query),
+        fetch_all_user_playlists(state, &uid),
         recent_played(state),
     );
 
     let mut errors = Vec::new();
     let playlists_ok = playlists_result.is_ok();
     let playlists = match playlists_result {
-        Ok(value) => playlists_from(value.get("playlist")),
+        Ok(list) => list,
         Err(error) => {
             errors.push(format!("歌单：{error}"));
             Vec::new()
@@ -1623,20 +1747,38 @@ pub async fn search_kind(
     Ok(data)
 }
 
-fn parse_lrc(text: &str) -> Vec<(f64, String)> {
+fn parse_lrc_offset_tag(tag: &str) -> Option<f64> {
+    tag.strip_prefix("offset:")
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite())
+}
+
+fn lrc_offset_ms(text: &str) -> Option<f64> {
+    let mut offset = None;
+    for raw in text.lines() {
+        let mut rest = raw.trim();
+        while rest.starts_with('[') {
+            let Some(end) = rest.find(']') else { break };
+            let tag = &rest[1..end];
+            if let Some(value) = parse_lrc_offset_tag(tag) {
+                offset = Some(value);
+            }
+            rest = &rest[end + 1..];
+        }
+    }
+    offset
+}
+
+fn parse_lrc_with_offset(text: &str, default_offset_ms: f64) -> Vec<(f64, String)> {
     let mut lines = Vec::new();
-    let mut offset_ms = 0.0f64;
+    let mut offset_ms = default_offset_ms;
     for raw in text.lines() {
         let mut rest = raw.trim();
         let mut times = Vec::new();
         while rest.starts_with('[') {
             let Some(end) = rest.find(']') else { break };
             let tag = &rest[1..end];
-            if let Some(value) = tag
-                .strip_prefix("offset:")
-                .and_then(|value| value.trim().parse::<f64>().ok())
-                .filter(|value| value.is_finite())
-            {
+            if let Some(value) = parse_lrc_offset_tag(tag) {
                 offset_ms = value;
             } else if let Some(time) = parse_lrc_time(tag) {
                 times.push(time);
@@ -1660,6 +1802,10 @@ fn parse_lrc(text: &str) -> Vec<(f64, String)> {
         }
     }
     lines
+}
+
+fn parse_lrc(text: &str) -> Vec<(f64, String)> {
+    parse_lrc_with_offset(text, 0.0)
 }
 
 fn parse_lrc_time(tag: &str) -> Option<f64> {
@@ -1914,28 +2060,76 @@ pub async fn lyric(
         .and_then(Value::as_str)
         .unwrap_or("");
 
-    let mut translated_lines = parse_lrc(translated);
-    filter_info_lines(&mut translated_lines, &title, &artist);
-    let mut translations: BTreeMap<i64, String> = BTreeMap::new();
-    for (time, text) in translated_lines {
-        translations.insert((time * 1000.0).round() as i64, text);
-    }
+    Ok(LyricData {
+        lines: build_lyric_lines(original, translated, &title, &artist),
+    })
+}
 
+/// Parse an LRC translation with the original's offset when the translation
+/// has no offset tag of its own. A translation that declares its own offset
+/// overrides the inherited value (same last-tag-wins semantics as parse_lrc).
+fn build_lyric_lines(
+    original: &str,
+    translated: &str,
+    title: &str,
+    artist: &str,
+) -> Vec<LyricLine> {
+    let original_offset_ms = lrc_offset_ms(original).unwrap_or(0.0);
+    let mut translated_lines = parse_lrc_with_offset(translated, original_offset_ms);
+    filter_info_lines(&mut translated_lines, title, artist);
     let mut parsed = parse_lrc(original);
-    filter_info_lines(&mut parsed, &title, &artist);
-    let lines = parsed
-        .into_iter()
-        .map(|(time, text)| {
-            let key = (time * 1000.0).round() as i64;
-            LyricLine {
-                time,
-                text,
-                translation: translations.get(&key).cloned(),
-            }
-        })
-        .collect();
+    filter_info_lines(&mut parsed, title, artist);
+    merge_translations(&parsed, &translated_lines)
+}
 
-    Ok(LyricData { lines })
+/// Match original and translated lines one-to-one by nearest timestamp within
+/// tolerance. A translation is consumed by at most one original line, and
+/// unmatched original lines keep `translation: None` (extra translations are
+/// dropped). On an exact distance tie the later translation wins, matching
+/// the previous map-based last-write-wins behavior for duplicate timestamps.
+fn merge_translations(
+    original: &[(f64, String)],
+    translated: &[(f64, String)],
+) -> Vec<LyricLine> {
+    const TRANSLATION_TOLERANCE_SECONDS: f64 = 0.2;
+    let mut lines = Vec::with_capacity(original.len());
+    let mut next_translation = 0usize;
+    for (time, text) in original {
+        while next_translation < translated.len()
+            && translated[next_translation].0 < *time - TRANSLATION_TOLERANCE_SECONDS
+        {
+            next_translation += 1;
+        }
+        let mut best: Option<(usize, f64)> = None;
+        let mut index = next_translation;
+        while index < translated.len() {
+            let candidate_time = translated[index].0;
+            if candidate_time > *time + TRANSLATION_TOLERANCE_SECONDS {
+                break;
+            }
+            let distance = (candidate_time - *time).abs();
+            let closer = match best {
+                Some((_, best_distance)) => distance <= best_distance,
+                None => true,
+            };
+            if closer {
+                best = Some((index, distance));
+            }
+            index += 1;
+        }
+        let translation = if let Some((match_index, _)) = best {
+            next_translation = match_index + 1;
+            Some(translated[match_index].1.clone())
+        } else {
+            None
+        };
+        lines.push(LyricLine {
+            time: *time,
+            text: text.clone(),
+            translation,
+        });
+    }
+    lines
 }
 
 pub async fn like_song(state: &AppState, id: String, like: bool) -> Result<LikeResult, String> {
@@ -1961,6 +2155,25 @@ pub async fn report_play_start(
     tokio::task::spawn_blocking(move || crate::libnetease::report_play_start(&id, &source_id))
         .await
         .map_err(|error| format!("播放上报线程失败: {error}"))?
+}
+
+/// Report using cookies captured when playback started, so retries cannot
+/// switch to a different account's live jar.
+pub async fn report_play_start_with_cookies(
+    state: &AppState,
+    cookies: &str,
+    id: String,
+    source_id: String,
+) -> Result<(), String> {
+    if state.account().is_none() {
+        return Err("请先登录网易云".to_string());
+    }
+    let cookies = cookies.to_string();
+    tokio::task::spawn_blocking(move || {
+        crate::libnetease::report_play_start_with_cookies(&id, &source_id, &cookies)
+    })
+    .await
+    .map_err(|error| format!("播放上报线程失败: {error}"))?
 }
 
 #[derive(Clone, Debug)]
@@ -2092,14 +2305,52 @@ pub async fn resolve_song_url(
 
 #[cfg(test)]
 mod tests {
-    use super::{filter_info_lines, normalize_song, parse_liked_ids, parse_lrc};
+    use super::{
+        build_lyric_lines, filter_info_lines, is_allowed_europe_radar, merge_translations,
+        normalize_song, parse_liked_ids, parse_lrc, playlist_page_more, promote_europe_radar_first,
+        push_playlist_unique, retain_playlists_with_sets, should_fetch_next_playlist_page,
+        PlaylistDto, UserPlaylistPager, USER_PLAYLIST_MAX_PAGES, USER_PLAYLIST_PAGE_SIZE,
+    };
     use serde_json::json;
+    use std::collections::HashSet;
 
     fn mk_lines(items: &[(f64, &str)]) -> Vec<(f64, String)> {
         items
             .iter()
             .map(|(time, text)| (*time, (*text).to_string()))
             .collect()
+    }
+
+    fn playlist(id: &str, name: &str, creator: &str, track_count: u64) -> PlaylistDto {
+        PlaylistDto {
+            id: id.to_string(),
+            name: name.to_string(),
+            cover_url: String::new(),
+            track_count,
+            play_count: 0,
+            description: String::new(),
+            creator: creator.to_string(),
+            special_type: 0,
+            update_time: 0,
+            subscribed: false,
+            tracks: Vec::new(),
+        }
+    }
+
+    fn playlist_page(ids: &[String], more: Option<serde_json::Value>) -> serde_json::Value {
+        let items: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                json!({
+                    "id": id,
+                    "name": id,
+                })
+            })
+            .collect();
+        match more {
+            Some(more) => json!({ "playlist": items, "more": more }),
+            None => json!({ "playlist": items }),
+        }
     }
 
     #[test]
@@ -2269,5 +2520,261 @@ mod tests {
             parse_liked_ids(&value),
             vec!["11".to_string(), "22".to_string()]
         );
+    }
+
+    #[test]
+    fn playlist_page_more_accepts_bool_number_and_missing() {
+        assert_eq!(playlist_page_more(&json!({"more": true})), Some(true));
+        assert_eq!(playlist_page_more(&json!({"more": false})), Some(false));
+        assert_eq!(playlist_page_more(&json!({"more": 1})), Some(true));
+        assert_eq!(playlist_page_more(&json!({"more": 0})), Some(false));
+        assert_eq!(playlist_page_more(&json!({})), None);
+        assert_eq!(
+            playlist_page_more(&json!({"result": {"more": 2}})),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn playlist_page_continue_decision_handles_more_and_page_length() {
+        assert!(should_fetch_next_playlist_page(Some(true), 1, 100));
+        assert!(!should_fetch_next_playlist_page(Some(false), 100, 100));
+        assert!(!should_fetch_next_playlist_page(Some(true), 0, 100));
+        assert!(!should_fetch_next_playlist_page(None, 99, 100));
+        assert!(should_fetch_next_playlist_page(None, 100, 100));
+    }
+
+    #[test]
+    fn playlist_pagination_follows_more_flag() {
+        let mut pager = UserPlaylistPager::new();
+        assert_eq!(pager.next_offset(), Some(0));
+        pager
+            .accept_page(Ok(playlist_page(
+                &["p1".to_string(), "p2".to_string()],
+                Some(json!(true)),
+            )))
+            .unwrap();
+        assert_eq!(pager.next_offset(), Some(2));
+        pager
+            .accept_page(Ok(playlist_page(
+                &["p3".to_string()],
+                Some(json!(false)),
+            )))
+            .unwrap();
+        assert_eq!(pager.next_offset(), None);
+        let ids: Vec<String> = pager
+            .into_playlists()
+            .into_iter()
+            .map(|playlist| playlist.id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["p1".to_string(), "p2".to_string(), "p3".to_string()]
+        );
+    }
+
+    #[test]
+    fn playlist_pagination_without_more_uses_page_length() {
+        let full_ids: Vec<String> = (0..USER_PLAYLIST_PAGE_SIZE)
+            .map(|index| format!("full-{index}"))
+            .collect();
+        let mut pager = UserPlaylistPager::new();
+        pager
+            .accept_page(Ok(playlist_page(&full_ids, None)))
+            .unwrap();
+        assert_eq!(pager.next_offset(), Some(USER_PLAYLIST_PAGE_SIZE));
+        pager
+            .accept_page(Ok(playlist_page(&["short".to_string()], None)))
+            .unwrap();
+        assert_eq!(pager.next_offset(), None);
+        assert_eq!(pager.into_playlists().len(), USER_PLAYLIST_PAGE_SIZE + 1);
+
+        let empty_ids: Vec<String> = Vec::new();
+        let mut empty_pager = UserPlaylistPager::new();
+        empty_pager
+            .accept_page(Ok(playlist_page(&empty_ids, Some(json!(true)))))
+            .unwrap();
+        assert_eq!(empty_pager.next_offset(), None);
+    }
+
+    #[test]
+    fn playlist_pagination_stops_at_max_pages() {
+        let mut pager = UserPlaylistPager::new();
+        for page in 0..USER_PLAYLIST_MAX_PAGES {
+            assert_eq!(pager.next_offset(), Some(page));
+            let ids = vec![format!("p-{page}")];
+            pager
+                .accept_page(Ok(playlist_page(&ids, Some(json!(true)))))
+                .unwrap();
+        }
+        assert_eq!(pager.next_offset(), None);
+        assert_eq!(pager.into_playlists().len(), USER_PLAYLIST_MAX_PAGES);
+    }
+
+    #[test]
+    fn playlist_pagination_propagates_mid_page_failure() {
+        let mut pager = UserPlaylistPager::new();
+        pager
+            .accept_page(Ok(playlist_page(
+                &["p1".to_string()],
+                Some(json!(true)),
+            )))
+            .unwrap();
+        assert_eq!(pager.next_offset(), Some(1));
+        let error = pager
+            .accept_page(Err("第二页网络失败".to_string()))
+            .unwrap_err();
+        assert_eq!(error, "第二页网络失败");
+    }
+
+    #[test]
+    fn europe_radar_filter_requires_official_creator_and_plausible_count() {
+        let user_radar = playlist("u1", "欧美私人雷达", "普通用户", 40);
+        let official_radar = playlist("o1", "欧美私人雷达", "网易云音乐", 40);
+        let official_huge = playlist("o2", "欧美私人雷达", "网易云音乐", 300);
+        let user_other = playlist("u2", "其他歌单", "普通用户", 40);
+        assert!(!is_allowed_europe_radar(&user_radar));
+        assert!(is_allowed_europe_radar(&official_radar));
+        assert!(!is_allowed_europe_radar(&official_huge));
+        assert!(is_allowed_europe_radar(&user_other));
+    }
+
+    #[test]
+    fn retaining_radar_syncs_sets_and_lets_official_fixed_be_inserted() {
+        let user_radar = playlist("u1", "欧美私人雷达", "普通用户", 40);
+        let official_radar = playlist("o1", "欧美私人雷达", "网易云音乐", 40);
+        let other = playlist("x1", "其他", "普通用户", 10);
+        let mut list = vec![user_radar.clone(), other.clone()];
+        let mut ids = HashSet::new();
+        let mut names = HashSet::new();
+        for item in &list {
+            ids.insert(item.id.clone());
+            names.insert(item.name.trim().to_string());
+        }
+        retain_playlists_with_sets(&mut list, &mut ids, &mut names, is_allowed_europe_radar);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "x1");
+        assert!(!ids.contains("u1"));
+        assert!(!names.contains("欧美私人雷达"));
+
+        push_playlist_unique(&mut list, &mut ids, &mut names, official_radar.clone());
+        assert_eq!(list.len(), 2);
+        assert!(ids.contains("o1"));
+        assert!(names.contains("欧美私人雷达"));
+        push_playlist_unique(&mut list, &mut ids, &mut names, official_radar);
+        assert_eq!(list.len(), 2);
+        promote_europe_radar_first(&mut list);
+        assert_eq!(list[0].id, "o1");
+        assert_eq!(list[1].id, "x1");
+    }
+
+    #[test]
+    fn push_playlist_unique_does_not_record_id_when_name_duplicates() {
+        let mut list = vec![playlist("a", "同名", "creator", 1)];
+        let mut ids = HashSet::new();
+        let mut names = HashSet::new();
+        ids.insert("a".to_string());
+        names.insert("同名".to_string());
+        push_playlist_unique(
+            &mut list,
+            &mut ids,
+            &mut names,
+            playlist("b", "同名", "creator", 1),
+        );
+        assert_eq!(list.len(), 1);
+        assert!(!ids.contains("b"));
+    }
+
+    #[test]
+    fn lyric_translation_matches_exact_and_small_drift() {
+        let lines = build_lyric_lines(
+            "[00:01.00]hello\n[00:02.00]world",
+            "[00:01.00]你好\n[00:02.03]世界",
+            "",
+            "",
+        );
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].translation.as_deref(), Some("你好"));
+        assert_eq!(lines[1].translation.as_deref(), Some("世界"));
+    }
+
+    #[test]
+    fn lyric_translation_drops_matches_outside_tolerance() {
+        let lines = build_lyric_lines(
+            "[00:01.00]hello\n[00:02.00]world",
+            "[00:01.25]你好\n[00:05.00]多余",
+            "",
+            "",
+        );
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].translation.is_none());
+        assert!(lines[1].translation.is_none());
+    }
+
+    #[test]
+    fn lyric_translation_inherits_missing_offset_from_original() {
+        let lines = build_lyric_lines(
+            "[offset:500]\n[00:01.00]hello",
+            "[00:01.00]你好",
+            "",
+            "",
+        );
+        assert_eq!(lines.len(), 1);
+        assert!((lines[0].time - 0.5).abs() < 0.001);
+        assert_eq!(lines[0].translation.as_deref(), Some("你好"));
+    }
+
+    #[test]
+    fn lyric_translation_own_offset_overrides_original_offset() {
+        let lines = build_lyric_lines(
+            "[offset:500]\n[00:01.00]hello",
+            "[offset:-500]\n[00:01.00]你好",
+            "",
+            "",
+        );
+        assert_eq!(lines.len(), 1);
+        assert!((lines[0].time - 0.5).abs() < 0.001);
+        assert!(lines[0].translation.is_none());
+    }
+
+    #[test]
+    fn lyric_translation_uses_own_offset_without_original_offset() {
+        let lines = build_lyric_lines(
+            "[00:01.50]hello",
+            "[offset:-500]\n[00:01.00]你好",
+            "",
+            "",
+        );
+        assert_eq!(lines.len(), 1);
+        assert!((lines[0].time - 1.5).abs() < 0.001);
+        assert_eq!(lines[0].translation.as_deref(), Some("你好"));
+    }
+
+    #[test]
+    fn lyric_translation_matches_nearest_line_without_reuse() {
+        let original = mk_lines(&[(1.0, "one"), (2.0, "two")]);
+        let translated = mk_lines(&[(1.02, "一"), (1.99, "二")]);
+        let lines = merge_translations(&original, &translated);
+        assert_eq!(lines[0].translation.as_deref(), Some("一"));
+        assert_eq!(lines[1].translation.as_deref(), Some("二"));
+    }
+
+    #[test]
+    fn lyric_translation_duplicate_translation_timestamp_is_deterministic() {
+        let original = mk_lines(&[(1.0, "hello")]);
+        let translated = mk_lines(&[(1.0, "first"), (1.0, "second")]);
+        let lines = merge_translations(&original, &translated);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].translation.as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn lyric_translation_duplicate_original_timestamp_is_not_reused() {
+        let original = mk_lines(&[(1.0, "a"), (1.0, "b")]);
+        let translated = mk_lines(&[(1.0, "only")]);
+        let lines = merge_translations(&original, &translated);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].translation.as_deref(), Some("only"));
+        assert!(lines[1].translation.is_none());
     }
 }

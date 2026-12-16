@@ -67,10 +67,15 @@ pub fn save(cache: &CachedLibrary) {
     if let Ok(text) = serde_json::to_string(cache) {
         let path = cache_path();
         let temporary = path.with_extension(format!("json.tmp.{}", rand::random::<u64>()));
-        if fs::write(&temporary, &text).is_ok() {
-            if fs::rename(&temporary, &path).is_err() {
-                let _ = fs::remove_file(&temporary);
-            }
+        if let Err(error) = fs::write(&temporary, &text) {
+            let _ = fs::remove_file(&temporary);
+            crate::logger::log(
+                "warn",
+                "state",
+                &format!("write library cache failed: {error}"),
+            );
+        } else if fs::rename(&temporary, &path).is_err() {
+            let _ = fs::remove_file(&temporary);
         }
     }
 }

@@ -36,6 +36,11 @@ const char *ne_cookie_file(void);
 void ne_jar_reload(void);
 /* Thread-safe exported Cookie header (malloc'd copy, caller frees). */
 char *ne_global_cookie_header(void);
+/* Thread-safe copy of one cookie value from the global jar (malloc'd copy,
+ * caller frees; NULL when absent). Use this instead of dereferencing a pointer
+ * from ne_jar_get(ne_global_jar(), ...): concurrent ne_jar_reload() /
+ * set_cookies / clear_cookies frees the old jar and its strings. */
+char *ne_global_jar_get_copy(const char *name);
 /* opaque global jar handle (for ne_jar_save_file on exit) */
 struct ne_jar;
 struct ne_jar *ne_global_jar(void);
@@ -51,7 +56,8 @@ void ne_jar_apply_set_cookies(const char *set_cookies);
 /* API base URL. Default "https://music.163.com". Priority: explicit
  * ne_set_api_base() (highest) -> NE_API_BASE env (CLI/test hook) -> default.
  * Embedded hosts (Android, GUI) that cannot rely on the environment should
- * call ne_set_api_base() at startup. */
+ * call ne_set_api_base() at startup. The returned pointer is a thread-local
+ * snapshot valid until the next ne_api_base() call on the same thread. */
 const char *ne_api_base(void);
 void ne_set_api_base(const char *base);
 
