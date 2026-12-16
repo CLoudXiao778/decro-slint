@@ -62,18 +62,18 @@ Decro 的 Slint 原生 UI 便携版。界面按既有 Tauri 版重绘：自定�
 ### 迭代构建（不提升版本号）
 
 - push `main` 自动运行 `cargo fmt --check`、`cargo test`、Windows release 构建并上传 Actions artifact，但不会发布。
-- 设置页 footer 显示 `基础版本+提交短hash`，例如 `0.4.4+18df9b6`。
-- 产物名为 `Decro.Slint_0.4.4-<hash>_portable_x64.zip`，用 hash 区分每次提交。
+- 设置页 footer 显示 `基础版本+提交短hash`，例如 `0.4.5+18df9b6`。
+- 产物名为 `Decro.Slint_0.4.5-<hash>_portable_x64.zip`，用 hash 区分每次提交。
 - 常规功能和修复不修改 `Cargo.toml` 版本，只有积累到值得发布时才提升版本号。
 
 ### 正式发布
 
 1. 把 `CHANGELOG.md` 的 `Unreleased` 段改为新版本号，并更新 `Cargo.toml` 版本。
 2. 提交并推送 `main`，确认 Actions 的格式检查、测试和构建通过。
-3. 推送与版本一致的 tag，例如 `v0.4.4-slint`：
+3. 推送与版本一致的 tag，例如 `v0.4.5-slint`：
    ```bash
-   git tag v0.4.4-slint
-   git push origin v0.4.4-slint
+   git tag v0.4.5-slint
+   git push origin v0.4.5-slint
    ```
 4. Actions 会再次运行格式检查、测试和 release 构建；校验 tag 与 `Cargo.toml` 版本一致后，自动发布 GitHub prerelease。
 5. 发布资产使用干净的 `Decro.Slint_<version>_portable_x64.zip`，并附带 SHA256。

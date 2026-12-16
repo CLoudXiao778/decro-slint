@@ -4,8 +4,8 @@
 
 - 工作目录：`/home/cloud/code/decro-slint`
 - 仓库：`https://github.com/CLoudXiao778/decro-slint`，分支 `main`
-- 当前版本：`0.4.4`（已发布预发布版 `v0.4.4-slint`，commit `0b2ffcb`；后续普通迭代构建显示为 `0.4.4+<short hash>`）
-- 最新发布：`https://github.com/CLoudXiao778/decro-slint/releases/tag/v0.4.4-slint`
+- 当前版本：`0.4.5`（发版准备完成，tag `v0.4.5-slint` 待推送；发布链接与 SHA256 在 tag Actions 成功后补入）
+- 上一发布：`https://github.com/CLoudXiao778/decro-slint/releases/tag/v0.4.4-slint`
   - 资产：`Decro.Slint_0.4.4_portable_x64.zip`
   - SHA256：`deaa8f57e58b5ab5bb889fbe805864bb722cb3c502b7b563d2567eb4b85be71a`
   - 预发布；A/B/C 三批审查修复（实际音质/错误与 seek/四态登录/缓存快照/LRC/播放模式/歌词体验/喜欢入口/详情缓存/返回滚动/本地搜索/扫码恢复/真实来源上报）
@@ -14,6 +14,7 @@
 - 0.4.3 之后迭代：`0.4.3+e39aace` 增加登录诊断与续期心跳（`login/token/refresh`、15 分钟 account 校验、窗口恢复检查、`MUSIC_R_U`、保存锁）；Actions run 46782289076 通过。待 Windows 真机看 `refresh response` / `heartbeat` / `need login` 日志和“复制登录诊断”；P2 的单 jar + 单写者持久化尚未做
 - 0.4.3 之后迭代：`0.4.3+f21820d` 补登录失效处理与试听边界（301/account=null 清 DPAPI/C jar、清个人首页/资料库/详情并弹扫码；试听 30 秒结束停止并提示不再自动下一首；续期间隔 6 小时）；Actions run 46919977439 通过。待 Windows 真机验证：失效时是否真的弹登录、VIP 歌曲是否恢复完整播放、试听结束提示
 - 0.4.4 发布：A/B/C 三批审查修复已合入 main（实际音质、错误/seek、四态登录、首页/资料库快照、LRC 清洗、播放模式/上一首、歌词跟随/首句前/交叉淡入、喜欢入口/轻量 likes、详情缓存/返回栈/本地搜索、扫码落盘/重试、真实来源上报）；release commit `0b2ffcb`，tag `v0.4.4-slint`
+- 0.4.5 发布：批 1/2/3 审查修复（57 项：认证/续期语义、Cookie 原子提交与登录/导入/二维码事务、C/FFI 安全、详情搜索导航、播放循环/缓冲/设备恢复、媒体队列与播放上报、首页/资料库异步渲染与搜索、流式响应上限/重定向/缓存分页/目录回退、歌词翻译容差与 offset、UI 清理与封面/歌词页细节）+ 0.4.4 之后小修复（账号业务错误保留凭证、失效会话清理防 VIP 试听、歌单/歌词搜索对齐与封面、续期/恢复并发守卫、封面缓存索引/歌词渐隐/搜索入口等）；release commit 以本次提交为准
 - 定位：Tauri 版 Decro 的原生 Slint 重写，Windows x64 便携版。当前开始作为正式项目开发，不再是方案验证。
 - Tauri 参考仓库：`/home/cloud/code/neteaseM3PC`（只读参考；本对话后续专注修 Slint，不要再把两者混在一起改）。
 
@@ -74,7 +75,7 @@
 
 - **只使用 GitHub Actions**（`.github/workflows/build.yml`），不在本地或 `/tmp` 做发布构建，不再手动 `gh release create`，也不再通过取消 tag workflow 来保护手工资产。
 - push `main`：自动运行 `cargo fmt --all -- --check`、`cargo test --locked`、Windows MSVC release 构建，并上传 Actions artifact；不发布、不提升版本号。
-- 迭代构建的应用 footer 显示 `0.4.4+<short hash>`，产物名为 `Decro.Slint_<version>-<hash>_portable_x64.zip`，用 hash 区分每次提交。
+- 迭代构建的应用 footer 显示 `0.4.5+<short hash>`，产物名为 `Decro.Slint_<version>-<hash>_portable_x64.zip`，用 hash 区分每次提交。
 - 只有积累到值得发布时才提升 `Cargo.toml` 版本：把 `CHANGELOG.md` 的 `Unreleased` 改成新版本号段，push `main`，再推送 `vX.Y.Z-slint` tag。
 - push tag：同样先格式检查、测试、构建；校验 tag 与 `Cargo.toml` 版本一致后，自动发布 prerelease，资产使用干净的 `Decro.Slint_<version>_portable_x64.zip`，并附带 `sha256.txt`。
 - Actions 使用 Windows MSVC + 静态 CRT。
