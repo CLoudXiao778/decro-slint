@@ -2173,6 +2173,18 @@ pub struct ResolvedSong {
     pub trial: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolveSongError {
+    pub message: String,
+    pub unavailable: bool,
+}
+
+impl std::fmt::Display for ResolveSongError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 /// Resolve a playable CDN URL through libnetease's weapi/eapi implementation.
 /// The original Cirro library adds the `os=ios`/`appver` cookie pair that the
 /// player URL endpoint requires; a plain web request gets `url: null`.
@@ -2180,9 +2192,12 @@ pub async fn resolve_song_url(
     state: &AppState,
     id: &str,
     requested_level: Option<&str>,
-) -> Result<ResolvedSong, String> {
+) -> Result<ResolvedSong, ResolveSongError> {
     if id.is_empty() || !id.chars().all(|ch| ch.is_ascii_digit()) {
-        return Err("无效的歌曲 ID".to_string());
+        return Err(ResolveSongError {
+            message: "无效的歌曲 ID".to_string(),
+            unavailable: false,
+        });
     }
     let requested_level = requested_level.filter(|level| {
         matches!(
@@ -2217,7 +2232,7 @@ pub async fn resolve_song_url(
                 levels.push(fallback.to_string());
             }
         }
-        let mut last_error = String::new();
+        let mut last_error: Option<crate::libnetease::SongUrlError> = None;
         for level in levels.iter().map(String::as_str) {
             match crate::libnetease::song_url(&id_owned, level) {
                 Ok(song) => return Ok(song),
@@ -2227,33 +2242,54 @@ pub async fn resolve_song_url(
                         "song",
                         &format!("id={id_owned} level={level} failed: {error}"),
                     );
-                    last_error = error;
+                    let unavailable = error.unavailable;
+                    last_error = Some(error);
+                    if unavailable {
+                        break;
+                    }
                 }
             }
         }
-        Err(if last_error.is_empty() {
-            "该歌曲暂不可播放".to_string()
-        } else {
-            last_error
-        })
+        Err(
+            last_error.unwrap_or_else(|| crate::libnetease::SongUrlError {
+                message: "该歌曲暂不可播放".to_string(),
+                unavailable: false,
+            }),
+        )
     })
     .await
-    .map_err(|e| format!("音源解析线程失败: {e}"))??;
+    .map_err(|e| ResolveSongError {
+        message: format!("音源解析线程失败: {e}"),
+        unavailable: false,
+    })?
+    .map_err(|error| ResolveSongError {
+        message: error.message,
+        unavailable: error.unavailable,
+    })?;
 
     let url = resolved
         .url
         .strip_prefix("http://")
         .map(|rest| format!("https://{rest}"))
         .unwrap_or_else(|| resolved.url.clone());
-    let parsed = reqwest::Url::parse(&url).map_err(|_| "音源地址格式异常".to_string())?;
+    let parsed = reqwest::Url::parse(&url).map_err(|_| ResolveSongError {
+        message: "音源地址格式异常".to_string(),
+        unavailable: false,
+    })?;
     if parsed.scheme() != "https" {
-        return Err("音源地址必须使用 HTTPS".to_string());
+        return Err(ResolveSongError {
+            message: "音源地址必须使用 HTTPS".to_string(),
+            unavailable: false,
+        });
     }
     if !parsed
         .host_str()
         .is_some_and(crate::state::is_allowed_audio_host)
     {
-        return Err("音源地址不在允许的网易云域名内".to_string());
+        return Err(ResolveSongError {
+            message: "音源地址不在允许的网易云域名内".to_string(),
+            unavailable: false,
+        });
     }
 
     crate::logger::log(

@@ -912,6 +912,18 @@ pub struct SongUrl {
     pub code: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SongUrlError {
+    pub message: String,
+    pub unavailable: bool,
+}
+
+impl std::fmt::Display for SongUrlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 /// Parse a `player/url/v1` response. Extracted from `song_url` so the
 /// requested/actual quality rules can be tested without network access.
 pub fn parse_song_url_response(
@@ -919,7 +931,7 @@ pub fn parse_song_url_response(
     json: &Value,
     requested_level: &str,
     transport_code: i64,
-) -> Result<SongUrl, String> {
+) -> Result<SongUrl, SongUrlError> {
     let trial = json
         .pointer("/data/0/freeTrialInfo")
         .is_some_and(|value| !value.is_null());
@@ -957,7 +969,21 @@ pub fn parse_song_url_response(
         });
     }
     if trial {
-        return Err("该歌曲仅提供试听片段（需要会员）".to_string());
+        return Err(SongUrlError {
+            message: "该歌曲仅提供试听片段（需要会员）".to_string(),
+            unavailable: false,
+        });
+    }
+    if inner_code == 404 {
+        crate::logger::log(
+            "info",
+            "song",
+            &format!("unavailable id={id} level={requested_level} code={inner_code}"),
+        );
+        return Err(SongUrlError {
+            message: "该歌曲暂无版权或已下架，无法播放".to_string(),
+            unavailable: true,
+        });
     }
     if transport_code == 301 || inner_code == 301 {
         crate::logger::log(
@@ -966,30 +992,42 @@ pub fn parse_song_url_response(
             &format!("need login song-url id={id} code=301"),
         );
     }
-    Err(json
-        .pointer("/data/0/message")
-        .and_then(Value::as_str)
-        .filter(|message| !message.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("该歌曲暂不可播放（code={inner_code}）")))
+    Err(SongUrlError {
+        message: json
+            .pointer("/data/0/message")
+            .and_then(Value::as_str)
+            .filter(|message| !message.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("该歌曲暂不可播放（code={inner_code}）")),
+        unavailable: false,
+    })
 }
 
-pub fn song_url(id: &str, level: &str) -> Result<SongUrl, String> {
+pub fn song_url(id: &str, level: &str) -> Result<SongUrl, SongUrlError> {
     init();
     unsafe {
         let resp = ne_song_url_v1(cstring(id).as_ptr(), cstring(level).as_ptr());
-        let (code, err, body) = take_resp(resp)?;
+        let (code, err, body) = take_resp(resp).map_err(|message| SongUrlError {
+            message,
+            unavailable: false,
+        })?;
         crate::logger::log(
             "debug",
             "song",
             &format!("id={id} level={level} code={code} body_len={}", body.len()),
         );
-        let json: Value =
-            serde_json::from_str(&body).map_err(|e| format!("音源响应格式异常: {e}"))?;
+        let json: Value = serde_json::from_str(&body).map_err(|e| SongUrlError {
+            message: format!("音源响应格式异常: {e}"),
+            unavailable: false,
+        })?;
         match parse_song_url_response(id, &json, level, code) {
             Ok(song) => Ok(song),
-            Err(_message) if !err.is_empty() => Err(err),
-            Err(message) => Err(message),
+            Err(error) if error.unavailable => Err(error),
+            Err(_) if !err.is_empty() => Err(SongUrlError {
+                message: err,
+                unavailable: false,
+            }),
+            Err(error) => Err(error),
         }
     }
 }
@@ -1412,7 +1450,45 @@ mod tests {
             }]
         });
         let error = parse_song_url_response("4", &response, "exhigh", 200).unwrap_err();
-        assert!(error.contains("资源不存在"));
+        assert!(error.unavailable);
+        assert_eq!(error.message, "该歌曲暂无版权或已下架，无法播放");
+        assert_eq!(error.to_string(), error.message);
+    }
+
+    #[test]
+    fn song_url_404_without_message_is_unavailable() {
+        let response = json!({
+            "data": [{
+                "level": "standard",
+                "code": 404
+            }]
+        });
+        let error = parse_song_url_response("25639007", &response, "standard", 200).unwrap_err();
+        assert!(error.unavailable);
+        assert_eq!(error.message, "该歌曲暂无版权或已下架，无法播放");
+        assert!(!error.message.contains("404"));
+    }
+
+    #[test]
+    fn song_url_non_404_code_is_not_unavailable() {
+        let with_message = json!({
+            "data": [{
+                "code": 301,
+                "message": "需要登录"
+            }]
+        });
+        let error = parse_song_url_response("5", &with_message, "exhigh", 200).unwrap_err();
+        assert!(!error.unavailable);
+        assert_eq!(error.message, "需要登录");
+
+        let fallback = json!({
+            "data": [{
+                "code": -110
+            }]
+        });
+        let error = parse_song_url_response("6", &fallback, "hires", 200).unwrap_err();
+        assert!(!error.unavailable);
+        assert_eq!(error.message, "该歌曲暂不可播放（code=-110）");
     }
 
     #[test]

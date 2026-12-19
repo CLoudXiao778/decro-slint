@@ -14,13 +14,14 @@ mod netease;
 mod paths;
 mod secure_store;
 mod state;
+mod window_chrome;
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1259,6 +1260,7 @@ fn track_item(track: &netease::TrackDto, cover: Option<Image>) -> TrackItem {
         quality: track.quality.clone().into(),
         cover: cover.unwrap_or_default(),
         tint: color_for(&track.id),
+        unavailable: is_track_unavailable(&track.id),
     }
 }
 
@@ -1625,6 +1627,43 @@ fn set_track_cover_by_id(
     }
 }
 
+fn grey_out_track_in_model(model: &ModelRc<TrackItem>, id: &str) {
+    for index in 0..model.row_count() {
+        let Some(mut item) = model.row_data(index) else {
+            continue;
+        };
+        if item.id.as_str() == id && !item.unavailable {
+            item.unavailable = true;
+            model.set_row_data(index, item);
+        }
+    }
+}
+
+/// Must run on the UI thread: mutates the Slint row models in place.
+fn apply_track_unavailable_to_ui(ui: &AppWindow, id: &str) {
+    for model in [
+        ui.get_recent_tracks(),
+        ui.get_daily_tracks(),
+        ui.get_new_tracks(),
+        ui.get_library_tracks(),
+        ui.get_search_tracks(),
+        ui.get_detail_tracks(),
+        ui.get_queue_tracks(),
+    ] {
+        grey_out_track_in_model(&model, id);
+    }
+    let lyrics = ui.get_search_lyrics();
+    for index in 0..lyrics.row_count() {
+        let Some(mut item) = lyrics.row_data(index) else {
+            continue;
+        };
+        if item.track.id.as_str() == id && !item.track.unavailable {
+            item.track.unavailable = true;
+            lyrics.set_row_data(index, item);
+        }
+    }
+}
+
 async fn load_track_covers(
     state: Arc<AppState>,
     ui: Weak<AppWindow>,
@@ -1919,6 +1958,93 @@ static MEDIA_PLAYING: AtomicBool = AtomicBool::new(false);
 /// True while the currently resolved track was served as a 30s trial. The
 /// player must not silently auto-advance at the trial boundary.
 static CURRENT_TRIAL: AtomicBool = AtomicBool::new(false);
+/// Consecutive automatic skips of unavailable tracks. Reset by explicit user
+/// playback actions and on any successful resolution.
+static AUTO_SKIP_STREAK: AtomicU32 = AtomicU32::new(0);
+const MAX_AUTO_SKIP_TRACKS: u32 = 8;
+
+/// Per-session availability knowledge for lazily checked tracks. Lock order:
+/// any other lock (player, UI model access is on the UI thread) may be held
+/// before this registry; it never takes another lock while held.
+#[derive(Default)]
+struct TrackAvailability {
+    unavailable: HashSet<String>,
+    checked: HashSet<String>,
+    checking: HashSet<String>,
+}
+
+impl TrackAvailability {
+    fn is_unavailable(&self, id: &str) -> bool {
+        self.unavailable.contains(id)
+    }
+
+    fn mark_unavailable(&mut self, id: &str) -> bool {
+        self.checking.remove(id);
+        self.unavailable.insert(id.to_string())
+    }
+
+    fn mark_available(&mut self, id: &str) {
+        self.checked.insert(id.to_string());
+        self.checking.remove(id);
+    }
+
+    fn begin_check(&mut self, id: &str) -> bool {
+        if self.unavailable.contains(id) || self.checked.contains(id) || self.checking.contains(id)
+        {
+            return false;
+        }
+        self.checking.insert(id.to_string());
+        true
+    }
+
+    fn finish_check_unknown(&mut self, id: &str) {
+        self.checking.remove(id);
+    }
+}
+
+static TRACK_AVAILABILITY: OnceLock<Mutex<TrackAvailability>> = OnceLock::new();
+
+fn track_availability() -> &'static Mutex<TrackAvailability> {
+    TRACK_AVAILABILITY.get_or_init(|| Mutex::new(TrackAvailability::default()))
+}
+
+fn is_track_unavailable(id: &str) -> bool {
+    track_availability()
+        .lock()
+        .map(|tracks| tracks.is_unavailable(id))
+        .unwrap_or(false)
+}
+
+fn mark_track_unavailable(id: &str) -> bool {
+    let newly = track_availability()
+        .lock()
+        .map(|mut tracks| tracks.mark_unavailable(id))
+        .unwrap_or(false);
+    if newly {
+        logger::log("info", "track", &format!("track unavailable id={id}"));
+    }
+    newly
+}
+
+fn mark_track_available(id: &str) {
+    if let Ok(mut tracks) = track_availability().lock() {
+        tracks.mark_available(id);
+    }
+}
+
+fn begin_track_check(id: &str) -> bool {
+    track_availability()
+        .lock()
+        .map(|mut tracks| tracks.begin_check(id))
+        .unwrap_or(false)
+}
+
+fn finish_track_check_unknown(id: &str) {
+    if let Ok(mut tracks) = track_availability().lock() {
+        tracks.finish_check_unknown(id);
+    }
+}
+
 /// Serializes playback persistence with logout clearing the queue and removing
 /// `last-playback.json`. Lock order: `PLAYBACK_SAVE_LOCK` -> `player.lock()`.
 static PLAYBACK_SAVE_LOCK: Mutex<()> = Mutex::new(());
@@ -3874,7 +4000,13 @@ fn start_track(
         let state = state.clone();
         let generation = generation.clone();
         let audio = audio.clone();
-        runtime.spawn(async move {
+        let audio_track_title = track.name.clone();
+        let runtime = runtime.clone();
+        let player = _player.clone();
+        let lyrics = lyrics.clone();
+        let prefs = prefs.clone();
+        let spawn_runtime = runtime.clone();
+        spawn_runtime.spawn(async move {
             let resolved = match netease::resolve_song_url(
                 &state,
                 &audio_track_id,
@@ -3882,9 +4014,31 @@ fn start_track(
             )
             .await
             {
-                Ok(song) => song,
+                Ok(song) => {
+                    mark_track_available(&audio_track_id);
+                    song
+                }
                 Err(error) => {
-                    report_play_error(&ui, &generation, request, error);
+                    if generation.load(Ordering::Relaxed) != request {
+                        return;
+                    }
+                    if error.unavailable {
+                        handle_unavailable_track(
+                            &runtime,
+                            &state,
+                            &ui,
+                            &audio,
+                            &player,
+                            &lyrics,
+                            &generation,
+                            &prefs,
+                            &audio_track_id,
+                            &audio_track_title,
+                            request,
+                        );
+                        return;
+                    }
+                    report_play_error(&ui, &generation, request, error.message);
                     return;
                 }
             };
@@ -3901,6 +4055,7 @@ fn start_track(
             if generation.load(Ordering::Relaxed) != request {
                 return;
             }
+            AUTO_SKIP_STREAK.store(0, Ordering::Relaxed);
             if let Ok(mut quality) = current_quality_slot().lock() {
                 quality.actual = resolved.actual_level.clone();
                 quality.requested = stored_requested_quality.clone();
@@ -3939,10 +4094,22 @@ fn start_track(
                 let _ = tokio::fs::remove_file(&downloaded).await;
                 return;
             }
-            if let Err(message) =
-                send_audio_load(audio.tx.clone(), downloaded, resume_at, request, autoplay).await
+            match send_audio_load(audio.tx.clone(), downloaded, resume_at, request, autoplay).await
             {
-                report_play_error(&ui, &generation, request, message);
+                Ok(()) => {
+                    if generation.load(Ordering::Relaxed) == request {
+                        spawn_next_track_check(
+                            runtime.clone(),
+                            state.clone(),
+                            ui.clone(),
+                            player.clone(),
+                            prefs.clone(),
+                        );
+                    }
+                }
+                Err(message) => {
+                    report_play_error(&ui, &generation, request, message);
+                }
             }
         });
     }
@@ -3958,6 +4125,7 @@ fn toggle_playback(
     generation: &Arc<AtomicU64>,
     prefs: &Arc<Mutex<Prefs>>,
 ) {
+    AUTO_SKIP_STREAK.store(0, Ordering::Relaxed);
     let loaded = audio
         .snapshot
         .lock()
@@ -4055,6 +4223,79 @@ fn manual_prev_index(index: usize, len: usize, mode: PlayMode) -> Option<usize> 
     }
 }
 
+/// Remove an unplayable failed track from both queues and pick the next playable
+/// candidate using the same wrap rules as natural playback. Returns `None` when
+/// playback cannot continue (or when the failed track was not the current one).
+fn remove_failed_track_and_pick_next(
+    queue: &mut Vec<netease::TrackDto>,
+    original_queue: &mut Vec<netease::TrackDto>,
+    index: usize,
+    mode: PlayMode,
+    failed_id: &str,
+) -> Option<(usize, netease::TrackDto)> {
+    let was_current = queue
+        .get(index)
+        .is_some_and(|track| track.id.as_str() == failed_id);
+    original_queue.retain(|track| track.id.as_str() != failed_id);
+    let removed_before = queue
+        .iter()
+        .take(index)
+        .filter(|track| track.id.as_str() == failed_id)
+        .count();
+    queue.retain(|track| track.id.as_str() != failed_id);
+    if !was_current {
+        return None;
+    }
+    let base = index.saturating_sub(removed_before);
+    if queue.is_empty() {
+        return None;
+    }
+    if base < queue.len() {
+        return Some((base, queue[base].clone()));
+    }
+    match mode {
+        PlayMode::Sequential => None,
+        PlayMode::Loop | PlayMode::Shuffle | PlayMode::Single => Some((0, queue[0].clone())),
+    }
+}
+
+/// Remove a lazily-detected unplayable track from the queues without ever
+/// touching the currently playing entry. Keeps `index` pointing at the same
+/// track when an earlier entry is removed.
+fn remove_queued_track_by_id(
+    queue: &mut Vec<netease::TrackDto>,
+    original_queue: &mut Vec<netease::TrackDto>,
+    index: &mut usize,
+    current_id: Option<&str>,
+    track_id: &str,
+) -> bool {
+    if current_id == Some(track_id)
+        || queue
+            .get(*index)
+            .is_some_and(|track| track.id.as_str() == track_id)
+    {
+        return false;
+    }
+    let removed_before = queue
+        .iter()
+        .take(*index)
+        .filter(|track| track.id.as_str() == track_id)
+        .count();
+    let removed_queue = queue.iter().any(|track| track.id.as_str() == track_id);
+    let removed_original = original_queue
+        .iter()
+        .any(|track| track.id.as_str() == track_id);
+    queue.retain(|track| track.id.as_str() != track_id);
+    original_queue.retain(|track| track.id.as_str() != track_id);
+    *index = (*index).saturating_sub(removed_before);
+    if queue.is_empty() {
+        *index = 0;
+    } else if *index >= queue.len() {
+        *index = queue.len() - 1;
+    }
+    removed_queue || removed_original
+}
+
 fn shuffle_keep_current(player: &mut Player) {
     if player.queue.len() < 2 {
         return;
@@ -4072,16 +4313,20 @@ fn shuffle_keep_current(player: &mut Player) {
     }
 }
 
-/// Replace the queue and keep `original_queue` in sync. While shuffle mode is
-/// active the new queue is shuffled around the selected track.
+/// Replace the queue and keep `original_queue` in sync. Known unplayable
+/// tracks are filtered out first; the requested track must survive. While
+/// shuffle mode is active the new queue is shuffled around the selected track.
 fn set_player_queue(
     player: &Arc<Mutex<Player>>,
     tracks: Vec<netease::TrackDto>,
     index: usize,
 ) -> Option<netease::TrackDto> {
-    if tracks.is_empty() {
-        return None;
-    }
+    let target_id = tracks.get(index)?.id.clone();
+    let tracks: Vec<netease::TrackDto> = tracks
+        .into_iter()
+        .filter(|track| !is_track_unavailable(&track.id))
+        .collect();
+    let index = tracks.iter().position(|track| track.id == target_id)?;
     let mut player = player.lock().ok()?;
     player.queue = tracks;
     player.original_queue = player.queue.clone();
@@ -4168,6 +4413,246 @@ fn play_queued_track(
     );
 }
 
+/// Called after audio resolution has definitively failed with a 404 for the
+/// current request. Marks the track unavailable everywhere, removes it from the
+/// queue and automatically advances to the next playable entry with a bounded
+/// skip streak.
+fn handle_unavailable_track(
+    runtime: &Arc<tokio::runtime::Runtime>,
+    state: &Arc<AppState>,
+    ui: &Weak<AppWindow>,
+    audio: &AudioHandle,
+    player: &Arc<Mutex<Player>>,
+    lyrics: &Arc<Mutex<Vec<netease::LyricLine>>>,
+    generation: &Arc<AtomicU64>,
+    prefs: &Arc<Mutex<Prefs>>,
+    failed_id: &str,
+    failed_title: &str,
+    request: u64,
+) {
+    mark_track_unavailable(failed_id);
+    logger::log(
+        "warn",
+        "play",
+        &format!("skip unavailable id={failed_id} title={failed_title} request={request}"),
+    );
+    let grey_id = failed_id.to_string();
+    update_ui(ui, move |ui| apply_track_unavailable_to_ui(ui, &grey_id));
+
+    let streak = AUTO_SKIP_STREAK
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+
+    let (next, queue_snapshot, new_index) = {
+        let mut locked = match player.lock() {
+            Ok(locked) => locked,
+            Err(_) => {
+                report_play_error(
+                    ui,
+                    generation,
+                    request,
+                    "该歌曲暂无版权或已下架".to_string(),
+                );
+                return;
+            }
+        };
+        let p = &mut *locked;
+        if let Some((idx, track)) = remove_failed_track_and_pick_next(
+            &mut p.queue,
+            &mut p.original_queue,
+            p.index,
+            p.mode,
+            failed_id,
+        ) {
+            p.index = idx;
+            p.current = Some(track.clone());
+            p.resume_position = 0.0;
+            (Some(track), p.queue.clone(), p.index)
+        } else {
+            (None, p.queue.clone(), p.index)
+        }
+    };
+
+    update_ui(ui, move |ui| {
+        ui.set_queue_tracks(ModelRc::from(Rc::new(VecModel::from(track_items_for_ui(
+            &queue_snapshot,
+        )))));
+        ui.set_queue_index(new_index as i32);
+    });
+
+    if streak > MAX_AUTO_SKIP_TRACKS {
+        AUTO_SKIP_STREAK.store(0, Ordering::Relaxed);
+        report_play_error(
+            ui,
+            generation,
+            request,
+            "连续多首歌曲无法播放，已停止自动跳过".to_string(),
+        );
+        return;
+    }
+
+    if let Some(next_track) = next {
+        play_queued_track(
+            next_track, runtime, state, ui, audio, player, lyrics, generation, prefs,
+        );
+        let message = format!("已跳过不可播放歌曲：{failed_title}");
+        update_ui(ui, move |ui| {
+            set_status_temp(ui, message, Duration::from_millis(2400));
+        });
+    } else {
+        report_play_error(
+            ui,
+            generation,
+            request,
+            format!("《{failed_title}》暂无版权或已下架，已无下一首可播放"),
+        );
+    }
+}
+
+fn spawn_next_track_check(
+    runtime: Arc<tokio::runtime::Runtime>,
+    state: Arc<AppState>,
+    ui: Weak<AppWindow>,
+    player: Arc<Mutex<Player>>,
+    prefs: Arc<Mutex<Prefs>>,
+) {
+    runtime.spawn(async move {
+        check_next_track(state, ui, player, prefs).await;
+    });
+}
+
+/// Lazily probe the next queued track while the current one plays. Known
+/// unplayable entries are removed immediately; an unchecked next track triggers
+/// one resolve request so a 404 removes and greys it out before it is reached.
+async fn check_next_track(
+    state: Arc<AppState>,
+    ui: Weak<AppWindow>,
+    player: Arc<Mutex<Player>>,
+    prefs: Arc<Mutex<Prefs>>,
+) {
+    let mut target: Option<netease::TrackDto> = None;
+    let mut removed_names: Vec<String> = Vec::new();
+    let mut queue_snapshot: Vec<netease::TrackDto> = Vec::new();
+    let mut removed_index = 0usize;
+
+    {
+        let Ok(mut locked) = player.lock() else {
+            return;
+        };
+        let p = &mut *locked;
+        loop {
+            let Some(next_index) = natural_next_index(p.index, p.queue.len(), p.mode) else {
+                break;
+            };
+            if next_index == p.index {
+                break;
+            }
+            let Some(next_track) = p.queue.get(next_index).cloned() else {
+                break;
+            };
+            if is_track_unavailable(&next_track.id) {
+                let current_id = p.current.as_ref().map(|track| track.id.clone());
+                if remove_queued_track_by_id(
+                    &mut p.queue,
+                    &mut p.original_queue,
+                    &mut p.index,
+                    current_id.as_deref(),
+                    &next_track.id,
+                ) {
+                    removed_names.push(next_track.name);
+                    continue;
+                }
+                break;
+            }
+            if begin_track_check(&next_track.id) {
+                target = Some(next_track);
+            }
+            break;
+        }
+        if !removed_names.is_empty() {
+            queue_snapshot = p.queue.clone();
+            removed_index = p.index;
+        }
+    }
+
+    if !removed_names.is_empty() {
+        let names = removed_names.join("、");
+        let index = removed_index;
+        update_ui(&ui, move |ui| {
+            ui.set_queue_tracks(ModelRc::from(Rc::new(VecModel::from(track_items_for_ui(
+                &queue_snapshot,
+            )))));
+            ui.set_queue_index(index as i32);
+            set_status_temp(
+                ui,
+                format!("已移出不可播放歌曲：{names}"),
+                Duration::from_millis(2400),
+            );
+        });
+    }
+
+    let Some(track) = target else {
+        return;
+    };
+    let prefs_snapshot = prefs.lock().map(|prefs| prefs.clone()).unwrap_or_default();
+    let selected = track_quality_map()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&track.id).cloned())
+        .unwrap_or_else(|| prefs_snapshot.quality.clone());
+    let requested = if selected == "auto" {
+        auto_quality(&track.quality).to_string()
+    } else {
+        selected
+    };
+    let result = netease::resolve_song_url(&state, &track.id, Some(requested.as_str())).await;
+    match result {
+        Ok(_) => {
+            mark_track_available(&track.id);
+        }
+        Err(error) if error.unavailable => {
+            let newly = mark_track_unavailable(&track.id);
+            logger::log(
+                "info",
+                "check",
+                &format!("next track unavailable id={} newly={newly}", track.id),
+            );
+            let grey_id = track.id.clone();
+            update_ui(&ui, move |ui| apply_track_unavailable_to_ui(ui, &grey_id));
+
+            let removal = match player.lock() {
+                Ok(mut locked) => {
+                    let p = &mut *locked;
+                    let current_id = p.current.as_ref().map(|current| current.id.clone());
+                    if remove_queued_track_by_id(
+                        &mut p.queue,
+                        &mut p.original_queue,
+                        &mut p.index,
+                        current_id.as_deref(),
+                        &track.id,
+                    ) {
+                        Some((p.queue.clone(), p.index))
+                    } else {
+                        None
+                    }
+                }
+                Err(_) => None,
+            };
+            if let Some((queue_snapshot, index)) = removal {
+                let message = format!("已移出不可播放歌曲：{}", track.name);
+                update_ui(&ui, move |ui| {
+                    ui.set_queue_tracks(ModelRc::from(Rc::new(VecModel::from(
+                        track_items_for_ui(&queue_snapshot),
+                    ))));
+                    ui.set_queue_index(index as i32);
+                    set_status_temp(ui, message, Duration::from_millis(2400));
+                });
+            }
+        }
+        Err(_) => finish_track_check_unknown(&track.id),
+    }
+}
+
 fn play_next_manual(
     runtime: &Arc<tokio::runtime::Runtime>,
     state: &Arc<AppState>,
@@ -4178,6 +4663,7 @@ fn play_next_manual(
     generation: &Arc<AtomicU64>,
     prefs: &Arc<Mutex<Prefs>>,
 ) {
+    AUTO_SKIP_STREAK.store(0, Ordering::Relaxed);
     let track = {
         let mut player = match player.lock() {
             Ok(player) => player,
@@ -4214,6 +4700,7 @@ fn play_prev_manual(
     generation: &Arc<AtomicU64>,
     prefs: &Arc<Mutex<Prefs>>,
 ) {
+    AUTO_SKIP_STREAK.store(0, Ordering::Relaxed);
     let token = generation.load(Ordering::Relaxed);
     let loaded_position = audio.snapshot.lock().ok().and_then(|snapshot| {
         if snapshot.token == token && snapshot.loaded && snapshot.position.is_finite() {
@@ -7866,6 +8353,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let prefs = prefs.clone();
         ui.on_play_track(move |id, context| {
             let id = id.to_string();
+            if is_track_unavailable(&id) {
+                if let Some(ui) = weak.upgrade() {
+                    set_status_temp(
+                        &ui,
+                        "该歌曲暂无版权或已下架".to_string(),
+                        Duration::from_millis(2400),
+                    );
+                }
+                return;
+            }
+            AUTO_SKIP_STREAK.store(0, Ordering::Relaxed);
             let context_kind = context.to_string();
             let context = context_kind.clone();
             let resolved = catalog
@@ -7924,18 +8422,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let audio = audio.clone();
         let prefs = prefs.clone();
         ui.on_play_detail(move |id| {
-            let track = catalog.lock().ok().and_then(|catalog| {
-                catalog
-                    .detail
-                    .iter()
-                    .find(|track| track.id == id.as_str())
-                    .cloned()
-            });
-            let Some(track) = track else { return };
+            let id = id.to_string();
             let context = catalog
                 .lock()
                 .map(|catalog| catalog.detail.clone())
                 .unwrap_or_default();
+            let track = if is_track_unavailable(&id) {
+                let start = context
+                    .iter()
+                    .position(|track| track.id == id.as_str())
+                    .unwrap_or(0);
+                let next_playable = context
+                    .iter()
+                    .skip(start)
+                    .find(|track| !is_track_unavailable(&track.id))
+                    .cloned();
+                match next_playable {
+                    Some(track) => track,
+                    None => {
+                        if let Some(ui) = weak.upgrade() {
+                            set_status_temp(
+                                &ui,
+                                "当前列表没有可播放的歌曲".to_string(),
+                                Duration::from_millis(2200),
+                            );
+                        }
+                        return;
+                    }
+                }
+            } else {
+                match context
+                    .iter()
+                    .find(|track| track.id == id.as_str())
+                    .cloned()
+                {
+                    Some(track) => track,
+                    None => return,
+                }
+            };
             let index = context
                 .iter()
                 .position(|item| item.id == track.id)
@@ -7943,6 +8467,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(track) = set_player_queue(&player, context, index) else {
                 return;
             };
+            AUTO_SKIP_STREAK.store(0, Ordering::Relaxed);
             let (source_kind, source_id) = weak
                 .upgrade()
                 .map(|ui| {
@@ -8143,12 +8668,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if index >= player.queue.len() {
                     return;
                 }
+                if is_track_unavailable(&player.queue[index].id) {
+                    return;
+                }
                 player.index = index;
                 let track = player.queue[index].clone();
                 player.current = Some(track.clone());
                 player.resume_position = 0.0;
                 track
             };
+            AUTO_SKIP_STREAK.store(0, Ordering::Relaxed);
             if let Some(ui) = weak.upgrade() {
                 ui.set_queue_open(false);
             }
@@ -8829,6 +9358,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .lock()
                 .map(|catalog| catalog.detail.clone())
                 .unwrap_or_default();
+            tracks.retain(|track| !is_track_unavailable(&track.id));
             if tracks.is_empty() {
                 if let Some(ui) = weak.upgrade() {
                     set_status_temp(
@@ -8839,6 +9369,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 return;
             }
+            AUTO_SKIP_STREAK.store(0, Ordering::Relaxed);
             let original = tracks.clone();
             tracks.shuffle(&mut rand::thread_rng());
             let first = tracks[0].clone();
@@ -8891,6 +9422,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let lyrics = lyrics.clone();
         let generation = generation.clone();
         ui.on_set_quality(move |value| {
+            AUTO_SKIP_STREAK.store(0, Ordering::Relaxed);
             let quality = normalize_quality(value.as_str()).to_string();
             if let Ok(mut prefs) = prefs.lock() {
                 prefs.quality = quality.clone();
@@ -9714,6 +10246,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    ui.on_start_window_drag(|| window_chrome::begin_window_drag());
+    window_chrome::install_window_hook();
     media::install_window_hook();
     let result = ui.run();
     let position = current_position(&audio, &player, &generation);
@@ -9743,11 +10277,12 @@ mod tests {
         natural_next_is_local_replay, playlist_cover_size, playlist_id_from_input,
         playlist_items_for_ui, playlist_items_with_covers, prev_should_restart, push_search_origin,
         qr_countdown_text, qr_poll_decision, qr_poll_should_continue, qr_retry_delay,
-        quality_label, report_target_matches, search_back_action, search_entry_action,
-        search_origin_detail_entry, search_origin_from_page, send_audio_load, set_queue_source,
-        sync_catalog_detail, take_back_target, take_pending_report, take_search_origin, AudioCmd,
-        Catalog, CoverImages, DetailEntry, PlayMode, PlayReport, Player, PlaylistTarget,
-        QrPollDecision, SearchBackAction, SearchEntryAction, SearchOrigin,
+        quality_label, remove_failed_track_and_pick_next, remove_queued_track_by_id,
+        report_target_matches, search_back_action, search_entry_action, search_origin_detail_entry,
+        search_origin_from_page, send_audio_load, set_queue_source, sync_catalog_detail,
+        take_back_target, take_pending_report, take_search_origin, AudioCmd, Catalog, CoverImages,
+        DetailEntry, PlayMode, PlayReport, Player, PlaylistTarget, QrPollDecision,
+        SearchBackAction, SearchEntryAction, SearchOrigin, TrackAvailability,
     };
     use crate::netease::{ArtistRef, HomeFeed, LyricLine, LyricSearchDto, PlaylistDto, TrackDto};
     use slint::{Rgba8Pixel, SharedPixelBuffer};
@@ -10617,5 +11152,306 @@ mod tests {
         assert_eq!(player.lock().unwrap().queue_source.id, "123456");
         set_queue_source(&player, "daily", "daily");
         assert_eq!(player.lock().unwrap().queue_source.id, "0");
+    }
+
+    fn queue_ids(tracks: &[TrackDto]) -> Vec<&str> {
+        tracks.iter().map(|track| track.id.as_str()).collect()
+    }
+
+    #[test]
+    fn failed_track_middle_of_sequential_advances_to_next() {
+        let mut queue = vec![
+            test_track("1", "One", "A"),
+            test_track("2", "Two", "A"),
+            test_track("3", "Three", "A"),
+        ];
+        let mut original = queue.clone();
+        let picked = remove_failed_track_and_pick_next(
+            &mut queue,
+            &mut original,
+            1,
+            PlayMode::Sequential,
+            "2",
+        );
+        let (index, track) = picked.expect("next track");
+        assert_eq!(index, 1);
+        assert_eq!(track.id, "3");
+        assert_eq!(queue_ids(&queue), vec!["1", "3"]);
+        assert_eq!(queue_ids(&original), vec!["1", "3"]);
+    }
+
+    #[test]
+    fn failed_track_end_of_sequential_has_no_next() {
+        let mut queue = vec![test_track("1", "One", "A"), test_track("2", "Two", "A")];
+        let mut original = queue.clone();
+        let picked = remove_failed_track_and_pick_next(
+            &mut queue,
+            &mut original,
+            1,
+            PlayMode::Sequential,
+            "2",
+        );
+        assert!(picked.is_none());
+        assert_eq!(queue_ids(&queue), vec!["1"]);
+        assert_eq!(queue_ids(&original), vec!["1"]);
+    }
+
+    #[test]
+    fn failed_track_end_wraps_for_repeating_modes() {
+        for mode in [PlayMode::Loop, PlayMode::Shuffle, PlayMode::Single] {
+            let mut queue = vec![
+                test_track("1", "One", "A"),
+                test_track("2", "Two", "A"),
+                test_track("3", "Three", "A"),
+            ];
+            let mut original = queue.clone();
+            let (index, track) =
+                remove_failed_track_and_pick_next(&mut queue, &mut original, 2, mode, "3")
+                    .expect("wrap to first");
+            assert_eq!(index, 0);
+            assert_eq!(track.id, "1");
+            assert_eq!(queue_ids(&queue), vec!["1", "2"]);
+            assert_eq!(queue_ids(&original), vec!["1", "2"]);
+        }
+    }
+
+    #[test]
+    fn failed_track_shuffle_non_tail_advances() {
+        let mut queue = vec![
+            test_track("1", "One", "A"),
+            test_track("2", "Two", "A"),
+            test_track("3", "Three", "A"),
+            test_track("4", "Four", "A"),
+        ];
+        let mut original = queue.clone();
+        let (index, track) =
+            remove_failed_track_and_pick_next(&mut queue, &mut original, 1, PlayMode::Shuffle, "2")
+                .expect("next track");
+        assert_eq!(index, 1);
+        assert_eq!(track.id, "3");
+        assert_eq!(queue_ids(&queue), vec!["1", "3", "4"]);
+        assert_eq!(queue_ids(&original), vec!["1", "3", "4"]);
+    }
+
+    #[test]
+    fn failed_track_with_duplicate_ids_removes_all_copies() {
+        let mut queue = vec![
+            test_track("a", "A", "X"),
+            test_track("b", "B", "X"),
+            test_track("a", "A2", "X"),
+            test_track("c", "C", "X"),
+        ];
+        let mut original = queue.clone();
+        let (index, track) =
+            remove_failed_track_and_pick_next(&mut queue, &mut original, 2, PlayMode::Loop, "a")
+                .expect("advance past duplicate");
+        assert_eq!(index, 1);
+        assert_eq!(track.id, "c");
+        assert_eq!(queue_ids(&queue), vec!["b", "c"]);
+        assert_eq!(queue_ids(&original), vec!["b", "c"]);
+    }
+
+    #[test]
+    fn failed_track_when_only_track_remains_returns_none() {
+        for mode in [
+            PlayMode::Sequential,
+            PlayMode::Loop,
+            PlayMode::Shuffle,
+            PlayMode::Single,
+        ] {
+            let mut queue = vec![test_track("1", "One", "A")];
+            let mut original = queue.clone();
+            assert!(
+                remove_failed_track_and_pick_next(&mut queue, &mut original, 0, mode, "1")
+                    .is_none()
+            );
+            assert!(queue.is_empty());
+            assert!(original.is_empty());
+        }
+    }
+
+    #[test]
+    fn failed_track_empty_queue_returns_none() {
+        let mut queue: Vec<TrackDto> = Vec::new();
+        let mut original = vec![test_track("1", "One", "A")];
+        assert!(remove_failed_track_and_pick_next(
+            &mut queue,
+            &mut original,
+            0,
+            PlayMode::Loop,
+            "1"
+        )
+        .is_none());
+        assert!(original.is_empty());
+    }
+
+    #[test]
+    fn failed_track_not_current_cleans_queues_without_advancing() {
+        let mut queue = vec![test_track("1", "One", "A"), test_track("2", "Two", "A")];
+        let mut original = queue.clone();
+        assert!(remove_failed_track_and_pick_next(
+            &mut queue,
+            &mut original,
+            0,
+            PlayMode::Loop,
+            "2"
+        )
+        .is_none());
+        assert_eq!(queue_ids(&queue), vec!["1"]);
+        assert_eq!(queue_ids(&original), vec!["1"]);
+    }
+
+    #[test]
+    fn queued_track_removal_after_current_keeps_index() {
+        let mut queue = vec![
+            test_track("1", "One", "A"),
+            test_track("2", "Two", "A"),
+            test_track("3", "Three", "A"),
+        ];
+        let mut original = queue.clone();
+        let mut index = 0usize;
+        assert!(remove_queued_track_by_id(
+            &mut queue,
+            &mut original,
+            &mut index,
+            Some("1"),
+            "2"
+        ));
+        assert_eq!(index, 0);
+        assert_eq!(queue_ids(&queue), vec!["1", "3"]);
+        assert_eq!(queue_ids(&original), vec!["1", "3"]);
+    }
+
+    #[test]
+    fn queued_track_removal_before_current_keeps_same_current() {
+        let mut queue = vec![
+            test_track("1", "One", "A"),
+            test_track("2", "Two", "A"),
+            test_track("3", "Three", "A"),
+        ];
+        let mut original = queue.clone();
+        let mut index = 2usize;
+        assert!(remove_queued_track_by_id(
+            &mut queue,
+            &mut original,
+            &mut index,
+            Some("3"),
+            "1"
+        ));
+        assert_eq!(index, 1);
+        assert_eq!(queue[index].id, "3");
+        assert_eq!(queue_ids(&queue), vec!["2", "3"]);
+        assert_eq!(queue_ids(&original), vec!["2", "3"]);
+    }
+
+    #[test]
+    fn queued_track_removal_never_touches_current() {
+        let mut queue = vec![test_track("1", "One", "A"), test_track("2", "Two", "A")];
+        let mut original = queue.clone();
+        let mut index = 0usize;
+        assert!(!remove_queued_track_by_id(
+            &mut queue,
+            &mut original,
+            &mut index,
+            Some("1"),
+            "1"
+        ));
+        assert_eq!(queue_ids(&queue), vec!["1", "2"]);
+        assert_eq!(queue_ids(&original), vec!["1", "2"]);
+
+        let mut index = 1usize;
+        assert!(!remove_queued_track_by_id(
+            &mut queue,
+            &mut original,
+            &mut index,
+            None,
+            "2"
+        ));
+        assert_eq!(queue_ids(&queue), vec!["1", "2"]);
+        assert_eq!(index, 1);
+    }
+
+    #[test]
+    fn queued_track_removal_deletes_all_duplicates() {
+        let mut queue = vec![
+            test_track("a", "A", "X"),
+            test_track("b", "B", "X"),
+            test_track("a", "A2", "X"),
+            test_track("c", "C", "X"),
+        ];
+        let mut original = queue.clone();
+        let mut index = 3usize;
+        assert!(remove_queued_track_by_id(
+            &mut queue,
+            &mut original,
+            &mut index,
+            Some("c"),
+            "a"
+        ));
+        assert_eq!(index, 1);
+        assert_eq!(queue[index].id, "c");
+        assert_eq!(queue_ids(&queue), vec!["b", "c"]);
+        assert_eq!(queue_ids(&original), vec!["b", "c"]);
+    }
+
+    #[test]
+    fn queued_track_removal_empty_queue_resets_index_and_reports_changes() {
+        let mut queue = vec![test_track("1", "One", "A")];
+        let mut original = queue.clone();
+        let mut index = 3usize;
+        assert!(remove_queued_track_by_id(
+            &mut queue,
+            &mut original,
+            &mut index,
+            Some("other"),
+            "1"
+        ));
+        assert!(queue.is_empty());
+        assert!(original.is_empty());
+        assert_eq!(index, 0);
+
+        let mut queue = vec![test_track("1", "One", "A"), test_track("2", "Two", "A")];
+        let mut original = queue.clone();
+        let mut index = 0usize;
+        assert!(!remove_queued_track_by_id(
+            &mut queue,
+            &mut original,
+            &mut index,
+            Some("1"),
+            "missing"
+        ));
+        assert_eq!(queue_ids(&queue), vec!["1", "2"]);
+        assert_eq!(index, 0);
+    }
+
+    #[test]
+    fn track_availability_registry_tracks_states_without_global_state() {
+        let mut availability = TrackAvailability::default();
+        assert!(!availability.is_unavailable("1"));
+
+        assert!(availability.begin_check("1"));
+        assert!(!availability.begin_check("1"));
+        availability.mark_available("1");
+        assert!(!availability.checking.contains("1"));
+        assert!(availability.checked.contains("1"));
+        assert!(!availability.begin_check("1"));
+        assert!(!availability.is_unavailable("1"));
+
+        assert!(availability.begin_check("2"));
+        assert!(availability.mark_unavailable("2"));
+        assert!(!availability.mark_unavailable("2"));
+        assert!(!availability.checking.contains("2"));
+        assert!(availability.is_unavailable("2"));
+        assert!(!availability.begin_check("2"));
+
+        assert!(availability.begin_check("3"));
+        assert!(availability.mark_unavailable("3"));
+        assert!(!availability.checking.contains("3"));
+
+        assert!(availability.begin_check("4"));
+        availability.finish_check_unknown("4");
+        assert!(!availability.checking.contains("4"));
+        assert!(!availability.is_unavailable("4"));
+        assert!(availability.begin_check("4"));
     }
 }
