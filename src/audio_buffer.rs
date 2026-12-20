@@ -52,6 +52,35 @@ pub fn natural_end(position: f32, duration: Option<f32>) -> bool {
     }
 }
 
+/// Sub-second remainder of rodio's saturated `(1f64 / frac) as u32` value.
+///
+/// `u32::MAX` nanoseconds is 4.294967295 s; `Duration::new` carries the whole
+/// seconds into its seconds field and keeps `u32::MAX % 1_000_000_000`
+/// (294_967_295) as the sub-second part. `Duration::subsec_nanos()` therefore
+/// never returns `u32::MAX` itself.
+const RODIO_SATURATED_SUBSEC_NANOS: u32 = 294_967_295;
+
+/// Undo rodio 0.20.1's symphonia `total_duration` overflow for gapless tracks.
+///
+/// rodio 0.20.1 (`src/decoder/symphonia.rs:172-175`) converts symphonia's
+/// `Time { seconds, frac }` with `Duration::new(seconds, (1f64 / frac) as u32)`.
+/// When a gapless MP3's computed duration lands exactly on a whole second
+/// (e.g. 11,616,000 frames at 48 kHz = 242.000 s), `frac` is `0.0`, so
+/// `1.0 / frac` is `inf` and `inf as u32` saturates to `u32::MAX` nanoseconds
+/// (4.294967295 s): a 242 s track is reported as 246.294967295 s.
+///
+/// Recover the whole-second duration by subtracting the saturated nanosecond
+/// value, which matches the post-carry sub-second remainder. Other values are
+/// returned unchanged: rodio truncates non-zero fractions to whole seconds,
+/// which is conservative and never exceeds the real duration.
+pub fn normalize_symphonia_duration(duration: std::time::Duration) -> std::time::Duration {
+    if duration.subsec_nanos() == RODIO_SATURATED_SUBSEC_NANOS {
+        duration.saturating_sub(std::time::Duration::from_nanos(u64::from(u32::MAX)))
+    } else {
+        duration
+    }
+}
+
 /// Decide what an empty prefetch buffer means once the decoder reports
 /// `finished`. `natural` is computed from the produced position vs. duration;
 /// a decoder error (spawn failure / abnormal exit) always counts as a decode
@@ -161,7 +190,7 @@ impl PrefetchSource {
     pub fn new_with_prefill(mut decoder: Decoder<BufReader<File>>, prefill_seconds: f32) -> Self {
         let channels = decoder.channels();
         let sample_rate = decoder.sample_rate();
-        let total_duration = decoder.total_duration();
+        let total_duration = decoder.total_duration().map(normalize_symphonia_duration);
         let frames_per_second = (sample_rate as usize).saturating_mul(channels as usize);
         let capacity_samples = frames_per_second
             .saturating_mul(PREFETCH_SECONDS)
@@ -738,9 +767,10 @@ fn decode_ahead(decoder: &mut Decoder<BufReader<File>>, shared: &Shared) {
 #[cfg(test)]
 mod tests {
     use super::{
-        end_reason_for_empty_buffer, natural_end, pending_applied_seek, seek_reset_target,
-        EndReason,
+        end_reason_for_empty_buffer, natural_end, normalize_symphonia_duration,
+        pending_applied_seek, seek_reset_target, EndReason,
     };
+    use std::time::Duration;
 
     #[test]
     fn natural_end_accepts_position_at_or_past_duration() {
@@ -761,6 +791,43 @@ mod tests {
         assert!(natural_end(10.0, None));
         assert!(natural_end(10.0, Some(0.0)));
         assert!(natural_end(10.0, Some(f32::NAN)));
+    }
+
+    #[test]
+    fn normalize_symphonia_duration_repairs_saturated_whole_second() {
+        // rodio builds Duration::new(242, u32::MAX) for a 242 s gapless MP3;
+        // Duration::new carries the saturated nanos into 246.294967295 s.
+        let buggy = Duration::new(242, u32::MAX);
+        assert_eq!(buggy, Duration::new(246, 294_967_295));
+        assert_eq!(
+            normalize_symphonia_duration(buggy),
+            Duration::from_secs(242)
+        );
+        assert_eq!(
+            normalize_symphonia_duration(Duration::new(3, u32::MAX)),
+            Duration::from_secs(3)
+        );
+    }
+
+    #[test]
+    fn normalize_symphonia_duration_leaves_other_values_unchanged() {
+        for &duration in &[
+            Duration::from_secs(242),
+            Duration::new(242, 25),
+            Duration::new(0, 1),
+            Duration::new(179, 500_000_000),
+        ] {
+            assert_eq!(normalize_symphonia_duration(duration), duration);
+        }
+    }
+
+    #[test]
+    fn natural_end_accepts_gapless_track_after_duration_normalization() {
+        let buggy = Duration::new(242, u32::MAX);
+        assert!(!natural_end(242.04, Some(buggy.as_secs_f32())));
+        let fixed = normalize_symphonia_duration(buggy);
+        assert!(natural_end(242.04, Some(fixed.as_secs_f32())));
+        assert!(natural_end(242.0, Some(242.0)));
     }
 
     #[test]

@@ -609,7 +609,9 @@ fn load_into_sink(
     // returns a 30 s VIP/copyright preview. Seeking past the decoded stream
     // makes the sink end at once, and the auto-next timer then starts a
     // different song. Clamp against the real decoded duration.
-    let duration = rodio::Source::total_duration(&decoder).map(|value| value.as_secs_f32());
+    let duration = rodio::Source::total_duration(&decoder)
+        .map(audio_buffer::normalize_symphonia_duration)
+        .map(|value| value.as_secs_f32());
     // With an unknown decoded length, do not seek: the stream may be a short
     // preview and would auto-next. An explicit user seek near the end is
     // allowed to land in the last seconds, but is clamped inside the file
@@ -945,9 +947,8 @@ fn spawn_audio() -> AudioHandle {
                         }
                         let result = sink.try_seek(Duration::from_secs_f32(target));
                         if let Ok(mut state) = snap.lock() {
-                            if let Err(error) = &result {
-                                state.seek_error =
-                                    Some(format!("定位失败，当前位置保持不变（{error:?}）"));
+                            if result.is_err() {
+                                state.seek_error = Some("定位失败，当前位置保持不变".to_string());
                             } else {
                                 state.seek_error = None;
                             }
