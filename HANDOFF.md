@@ -4,19 +4,24 @@
 
 - 工作目录：`/home/cloud/code/decro-slint`
 - 仓库：`https://github.com/CLoudXiao778/decro-slint`，分支 `main`
-- 当前版本：`0.4.6`（发版准备完成，tag `v0.4.6-slint` 待推送；发布链接与 SHA256 在 tag Actions 成功后补入）
+- 当前版本：`0.4.6`（已发布预发布版 `v0.4.6-slint`，commit `2f7d386`；后续普通迭代构建显示为 `0.4.6+<short hash>`）
+- 最新发布：`https://github.com/CLoudXiao778/decro-slint/releases/tag/v0.4.6-slint`
+  - 资产：`Decro.Slint_0.4.6_portable_x64.zip`
+  - SHA256：`7a1ca3076c794f3c5cd0b4ffd445a65f3b8f50bff61d6fee14ae09da3eb5ed97`
+  - 大小：`9021409` 字节（约 8.60 MiB）
+  - 预发布；登录续期彻底修复（任何含 `MUSIC_U` 会话统一走 token refresh、事务化捕获与失败保留凭证）+ 不可播放歌曲灰显/懒探测下一首移出队列/自动跳过上限、窗口原生拖动与边缘缩放、《轻轨列车》整秒时长 04:02 修复与跳转失败友好提示；release commit `2f7d386`，tag `v0.4.6-slint`，Actions run `50799893859`（main）、`50800056586`（tag）通过
 - 上一发布：`https://github.com/CLoudXiao778/decro-slint/releases/tag/v0.4.5-slint`
   - 资产：`Decro.Slint_0.4.5_portable_x64.zip`
   - SHA256：`5471f3cfff691d4f9958ba2c36ec39136700b639e915486325dde5f16c8dfc92`
   - 预发布；批 1/2/3 审查修复 57 项 + 0.4.4 之后小修复（账号业务错误保留凭证、失效会话清理防 VIP 试听、歌单/歌词搜索对齐与封面、续期/恢复并发守卫、封面缓存/歌词渐隐/搜索入口等）
 - 再上一发布：`v0.4.4-slint`（`deaa8f57e58b5ab5bb889fbe805864bb722cb3c502b7b563d2567eb4b85be71a`）
-- 历史上误发的雷达 0.4.3 release/tag 已删除；`v0.4.3-slint` 是上一版，最新已发布为 `v0.4.5-slint`（`v0.4.6-slint` 发布后更新）
+- 历史上误发的雷达 0.4.3 release/tag 已删除；`v0.4.3-slint` 是上一版，当前最新为 `v0.4.6-slint`
 - 0.4.3 之后迭代：`0.4.3+bdc3074` 完成审查修复：预解码缓冲声道对齐、同步 seek、进度量纲、首页缓存完整性、歌词分类检索、详情返回栈、Set-Cookie 同步等；Actions run 45105565107 通过
 - 0.4.3 之后迭代：`0.4.3+e39aace` 增加登录诊断与续期心跳（`login/token/refresh`、15 分钟 account 校验、窗口恢复检查、`MUSIC_R_U`、保存锁）；Actions run 46782289076 通过。待 Windows 真机看 `refresh response` / `heartbeat` / `need login` 日志和“复制登录诊断”；P2 的单 jar + 单写者持久化尚未做
 - 0.4.3 之后迭代：`0.4.3+f21820d` 补登录失效处理与试听边界（301/account=null 清 DPAPI/C jar、清个人首页/资料库/详情并弹扫码；试听 30 秒结束停止并提示不再自动下一首；续期间隔 6 小时）；Actions run 46919977439 通过。待 Windows 真机验证：失效时是否真的弹登录、VIP 歌曲是否恢复完整播放、试听结束提示
 - 0.4.4 发布：A/B/C 三批审查修复已合入 main（实际音质、错误/seek、四态登录、首页/资料库快照、LRC 清洗、播放模式/上一首、歌词跟随/首句前/交叉淡入、喜欢入口/轻量 likes、详情缓存/返回栈/本地搜索、扫码落盘/重试、真实来源上报）；release commit `0b2ffcb`，tag `v0.4.4-slint`
 - 0.4.5 发布：批 1/2/3 审查修复（57 项：认证/续期语义、Cookie 原子提交与登录/导入/二维码事务、C/FFI 安全、详情搜索导航、播放循环/缓冲/设备恢复、媒体队列与播放上报、首页/资料库异步渲染与搜索、流式响应上限/重定向/缓存分页/目录回退、歌词翻译容差与 offset、UI 清理与封面/歌词页细节）+ 0.4.4 之后小修复（账号业务错误保留凭证、失效会话清理防 VIP 试听、歌单/歌词搜索对齐与封面、续期/恢复并发守卫、封面缓存索引/歌词渐隐/搜索入口等）；release commit `1c6d79e`，tag `v0.4.5-slint`，Actions run `49741261251` 通过
-- 0.4.6 发布：登录续期彻底修复（任何含 `MUSIC_U` 会话统一走 `libnetease::login_refresh`，事务化延迟捕获并校验 Set-Cookie，失败不误清凭证，DPAPI 读取失败保留凭证，退出补持久化；移除网页续期回退）+ 不可播放歌曲灰显/懒探测下一首移出队列/自动跳过与上限、窗口原生拖动与边缘缩放、《轻轨列车》整秒时长 04:02 修复与跳转失败友好提示；release commit 以本次提交为准
+- 0.4.6 发布：登录续期彻底修复（任何含 `MUSIC_U` 会话统一走 `libnetease::login_refresh`，事务化延迟捕获并校验 Set-Cookie，失败不误清凭证，DPAPI 读取失败保留凭证，退出补持久化；移除网页续期回退）+ 不可播放歌曲灰显/懒探测下一首移出队列/自动跳过与上限、窗口原生拖动与边缘缩放、《轻轨列车》整秒时长 04:02 修复与跳转失败友好提示；release commit `2f7d386`，tag `v0.4.6-slint`，Actions run `50799893859`（main）与 `50800056586`（tag）通过
 - 定位：Tauri 版 Decro 的原生 Slint 重写，Windows x64 便携版。当前开始作为正式项目开发，不再是方案验证。
 - Tauri 参考仓库：`/home/cloud/code/neteaseM3PC`（只读参考；本对话后续专注修 Slint，不要再把两者混在一起改）。
 
@@ -89,7 +94,7 @@
 
 ## 当前待办/风险
 
-- **0.4.6 发版中**：`v0.4.6-slint` 待推送，发布后在此补入 release commit、Actions run、资产 SHA256 与 release URL；上一发布为 `v0.4.5-slint`（`5471f3cfff691d4f9958ba2c36ec39136700b639e915486325dde5f16c8dfc92`，Actions run `49741261251`）。
+- **最新发布为 0.4.6**：`v0.4.6-slint` 已由 GitHub Actions 自动发布并校验 SHA256（`7a1ca3076c794f3c5cd0b4ffd445a65f3b8f50bff61d6fee14ae09da3eb5ed97`，`9021409` 字节，Actions run `50799893859` main / `50800056586` tag）。
 - **0.4.6 待 Windows 真机验证**：重点验证标题栏原生拖动与四边/四角缩放（最大化不缩放、拖动后按钮不卡住）、《轻轨列车》整秒时长显示 04:02 与跳转失败友好提示、不可播放歌曲灰显/懒探测下一首移出队列/连续自动跳过上限，以及登录续期约 3 天不再掉登录（观察 `netease-refresh.txt`、`refresh`/`heartbeat` 日志与重启后仍保持登录）；同时保留 0.4.5 清单（扫码/导入与登出并发、详情/搜索返回与缓存详情播放队列、单曲循环断网连续播放、启动无音频设备后插入恢复、首页/资料库异步刷新与本地搜索、重定向白名单、换歌无封面占位与登出清理、歌词页提前关闭）与 0.4.4/0.4.3 清单。
 - **Windows 播放设备跟随待真机验证**：音频线程每 750ms 比对一次系统默认输出端点 ID，切换后重建 cpal 输出流并在新设备上恢复当前曲目。日志应出现 `default output changed; reopened ...`；重点验证播放中/暂停中切换扬声器↔耳机、蓝牙设备、曲尾 3 秒内切换。无法取得端点 ID 时回退为不跟随。
 - **Windows 11 任务栏**：如果系统不显示传统缩略图工具栏，任务栏上一首/播放暂停/下一首按钮不可见；进度条仍可用。已改为在 `TaskbarButtonCreated` 后注册并监听 Explorer 重启，窗口子类在事件循环中等待原生窗口就绪后安装；需真机确认悬停任务栏图标时按钮可见且点击有反应（日志 `taskbar button clicked id=`）、Explorer 重启后仍能恢复。
