@@ -2774,7 +2774,8 @@ mod tests {
         assert!(!has_cookie("MUSIC_U=u", "__csrf"));
     }
 
-    const QR_SEVEN_COOKIES: &str = "MUSIC_A_T=a; MUSIC_R_T=r; MUSIC_U=u; NMTID=id; __csrf=csrf; os=pc; sDeviceId=dev";
+    const QR_SEVEN_COOKIES: &str =
+        "MUSIC_A_T=a; MUSIC_R_T=r; MUSIC_U=u; NMTID=id; __csrf=csrf; os=pc; sDeviceId=dev";
 
     #[test]
     fn qr_cookies_without_music_r_u_are_ready_for_token_refresh() {
@@ -2820,11 +2821,17 @@ mod tests {
         assert!(!refresh_rotation_succeeded(before, missing_csrf));
         let empty_csrf = "MUSIC_U=new-u; __csrf=";
         assert!(!refresh_rotation_succeeded(before, empty_csrf));
-        assert!(!refresh_rotation_succeeded(before, "MUSIC_U=; __csrf=new-csrf"));
+        assert!(!refresh_rotation_succeeded(
+            before,
+            "MUSIC_U=; __csrf=new-csrf"
+        ));
         // Real rotation: new MUSIC_U + new __csrf + first MUSIC_R_U.
         let rotated = "MUSIC_A_T=a; MUSIC_R_T=r; MUSIC_U=new-u; MUSIC_R_U=new-r; NMTID=old-id; __csrf=new-csrf; os=pc; sDeviceId=dev";
         assert!(refresh_rotation_succeeded(before, rotated));
-        assert!(refresh_rotation_succeeded(before, "MUSIC_U=new-u; __csrf=new-csrf"));
+        assert!(refresh_rotation_succeeded(
+            before,
+            "MUSIC_U=new-u; __csrf=new-csrf"
+        ));
     }
 
     #[test]
@@ -2860,7 +2867,10 @@ mod tests {
                 .iter()
                 .map(|item| (item.name.as_str(), item.reason))
                 .collect::<Vec<_>>(),
-            vec![("MUSIC_A", "auth-delete-blocked"), ("__csrf", "auth-delete-blocked")]
+            vec![
+                ("MUSIC_A", "auth-delete-blocked"),
+                ("__csrf", "auth-delete-blocked")
+            ]
         );
         assert_eq!(
             before,
