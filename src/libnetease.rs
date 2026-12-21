@@ -57,13 +57,21 @@ struct NeResp {
 /// Result of `/weapi/login/token/refresh`. `biz_code` is NetEase's real
 /// success signal (201 success, 400 rejected, 504 expired); `code` can stay
 /// 200 even when `bizCode` is 400.
+///
+/// `request_cookies` is the jar snapshot after `ne_apply_request_strategy`
+/// and before the request; `raw_set_cookies` holds the response `Set-Cookie`
+/// lines captured on this thread (never applied to the live jar by the
+/// transport); `request_epoch` is the cookie epoch captured before sending so
+/// `auth::refresh_session` can discard results that raced a login or logout.
 #[derive(Clone, Debug)]
 pub struct RefreshReport {
     pub http_status: i64,
     pub code: i64,
     pub biz_code: Option<i64>,
     pub message: String,
-    pub cookies: String,
+    pub request_cookies: String,
+    pub raw_set_cookies: String,
+    pub request_epoch: u64,
 }
 
 #[repr(C)]
@@ -121,15 +129,18 @@ static CRYPTO_LOCK: Mutex<()> = Mutex::new(());
 static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
 static PENDING_SET_COOKIES: Mutex<Option<PendingSetCookies>> = Mutex::new(None);
 
-/// When active, `qr_check_capture` captures the QR response Set-Cookie headers
-/// instead of letting the transport apply them to the live jar before the 803
-/// login transaction has verified the candidate cookies.
+/// When active, `qr_check_capture` and `login_refresh` capture the response
+/// `Set-Cookie` headers on the calling thread instead of letting the transport
+/// apply them to the live jar before the caller has verified and committed the
+/// candidate cookies. Transport requests run synchronously on the same thread,
+/// so a thread-local buffer is sufficient and cannot leak across concurrent
+/// QR/refresh calls.
 thread_local! {
-    static QR_SET_COOKIE_CAPTURE: RefCell<Option<String>> = RefCell::new(None);
+    static DEFERRED_SET_COOKIE_CAPTURE: RefCell<Option<String>> = RefCell::new(None);
 }
 
 fn capture_deferred_set_cookies(raw: &str) -> bool {
-    QR_SET_COOKIE_CAPTURE.with(|slot| {
+    DEFERRED_SET_COOKIE_CAPTURE.with(|slot| {
         let mut slot = slot.borrow_mut();
         let Some(buffer) = slot.as_mut() else {
             return false;
@@ -144,12 +155,28 @@ fn capture_deferred_set_cookies(raw: &str) -> bool {
     })
 }
 
-struct QrCaptureGuard;
+/// Starts a deferred Set-Cookie capture on the current thread. Dropping the
+/// guard (including on early error returns) always clears the buffer so the
+/// next request on this thread applies Set-Cookie normally again.
+struct DeferredSetCookieCaptureGuard;
 
-impl Drop for QrCaptureGuard {
+impl DeferredSetCookieCaptureGuard {
+    fn start() -> Self {
+        DEFERRED_SET_COOKIE_CAPTURE.with(|slot| {
+            *slot.borrow_mut() = Some(String::new());
+        });
+        Self
+    }
+
+    fn take(&self) -> String {
+        DEFERRED_SET_COOKIE_CAPTURE.with(|slot| slot.borrow_mut().take().unwrap_or_default())
+    }
+}
+
+impl Drop for DeferredSetCookieCaptureGuard {
     fn drop(&mut self) {
-        QR_SET_COOKIE_CAPTURE.with(|slot| {
-            let _ = slot.borrow_mut().take();
+        DEFERRED_SET_COOKIE_CAPTURE.with(|slot| {
+            *slot.borrow_mut() = None;
         });
     }
 }
@@ -709,10 +736,7 @@ pub fn qr_check(unikey: &str) -> Result<(i32, String), String> {
 /// builds and validates a local candidate before committing it atomically.
 pub fn qr_check_capture(unikey: &str) -> Result<(i32, String, String), String> {
     init();
-    QR_SET_COOKIE_CAPTURE.with(|slot| {
-        *slot.borrow_mut() = Some(String::new());
-    });
-    let _guard = QrCaptureGuard;
+    let capture = DeferredSetCookieCaptureGuard::start();
     let result = unsafe {
         let mut code = 0.0f64;
         let mut body_len = 0usize;
@@ -729,7 +753,7 @@ pub fn qr_check_capture(unikey: &str) -> Result<(i32, String, String), String> {
             Ok((code as i32, body))
         }
     }?;
-    let captured = QR_SET_COOKIE_CAPTURE.with(|slot| slot.borrow_mut().take().unwrap_or_default());
+    let captured = capture.take();
     Ok((result.0, result.1, captured))
 }
 
@@ -743,19 +767,32 @@ fn value_i64(value: &Value) -> Option<i64> {
 ///
 /// The C wrapper keeps the request cookie set verbatim (os=pc from
 /// ApplyRequestStrategy), matching the Go `LoginRefreshService`; see the
-/// comment in `vendor/libnetease/src/service/services.c`.
+/// comment in `vendor/libnetease/src/service/services.c`. Do not switch this
+/// back to `ne_create_weapi`: it injects os=ios/appver=9.0.65 and NetEase
+/// rejects the renewal with bizCode=400.
+///
+/// Invariants (see `docs/session-refresh.md`; do not regress):
+/// - Every session with `MUSIC_U` may call this endpoint, including QR/import
+///   cookies without `MUSIC_R_U`; `MUSIC_R_U` is issued by the response, not a
+///   prerequisite.
+/// - Response `Set-Cookie` lines are captured on this thread and returned in
+///   `RefreshReport::raw_set_cookies`; the transport must not mutate the live
+///   jar. `auth::refresh_session` validates and commits a local candidate in
+///   one epoch-guarded transaction.
 pub fn login_refresh() -> Result<RefreshReport, String> {
     init();
-    // Apply os=pc/NMTID before snapshotting the request diagnostics; the C
-    // refresh entry point applies the same idempotent strategy again.
+    // Apply os=pc/NMTID before snapshotting the request diagnostics and the
+    // cookie epoch; the C refresh entry point applies the same idempotent
+    // strategy again.
     unsafe { ne_apply_request_strategy() };
-    let request_jar = cookie_header();
-    let names = crate::cookie_policy::cookie_names(&request_jar);
-    let csrf_len = crate::cookie_policy::cookie_value(&request_jar, "__csrf")
+    let request_cookies = cookie_header();
+    let request_epoch = state::cookie_epoch();
+    let names = crate::cookie_policy::cookie_names(&request_cookies);
+    let csrf_len = crate::cookie_policy::cookie_value(&request_cookies, "__csrf")
         .map(str::len)
         .unwrap_or(0);
-    let os = crate::cookie_policy::cookie_value(&request_jar, "os").unwrap_or("-");
-    let music_r_u = crate::cookie_policy::cookie_value(&request_jar, "MUSIC_R_U").is_some();
+    let os = crate::cookie_policy::cookie_value(&request_cookies, "os").unwrap_or("-");
+    let music_r_u = crate::cookie_policy::cookie_value(&request_cookies, "MUSIC_R_U").is_some();
     crate::logger::log(
         "info",
         "auth",
@@ -764,8 +801,10 @@ pub fn login_refresh() -> Result<RefreshReport, String> {
             names.join(",")
         ),
     );
+    let capture = DeferredSetCookieCaptureGuard::start();
     let resp = unsafe { ne_login_refresh() };
     let (code, http_status, err, body) = unsafe { take_resp_full(resp)? };
+    let raw_set_cookies = capture.take();
     if http_status == 0 && !err.is_empty() {
         return Err(err);
     }
@@ -785,16 +824,19 @@ pub fn login_refresh() -> Result<RefreshReport, String> {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let cookies = cookie_header();
     crate::logger::log(
         "debug",
         "auth",
         &format!(
-            "refresh response http={http_status} code={code} bizCode={} body_len={}",
+            "refresh response http={http_status} code={code} bizCode={} body_len={} captured_set_cookie_lines={}",
             biz_code
                 .map(|value| value.to_string())
                 .unwrap_or_else(|| "-".to_string()),
-            body.len()
+            body.len(),
+            raw_set_cookies
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count()
         ),
     );
     Ok(RefreshReport {
@@ -802,7 +844,9 @@ pub fn login_refresh() -> Result<RefreshReport, String> {
         code,
         biz_code,
         message,
-        cookies,
+        request_cookies,
+        raw_set_cookies,
+        request_epoch,
     })
 }
 
@@ -1260,8 +1304,9 @@ unsafe fn transport_impl(
                 .filter(|value| !value.is_empty())
                 .collect::<Vec<_>>()
                 .join("\n");
-            // QR polling captures Set-Cookie for the 803 transaction instead
-            // of mutating the live jar before validation.
+            // QR polling and token refresh capture Set-Cookie on this thread
+            // for their validation transaction instead of mutating the live
+            // jar before the candidate cookies have been verified.
             if !capture_deferred_set_cookies(&set_cookies) {
                 let filtered = if set_cookies.trim().is_empty() {
                     FilteredSetCookies::default()
@@ -1381,7 +1426,8 @@ unsafe fn alloc_c_string(value: &str) -> *mut c_char {
 mod tests {
     use super::{
         append_limited, capture_deferred_set_cookies, decro_free, is_transport_error,
-        make_response, parse_song_url_response, qr_error, QR_SET_COOKIE_CAPTURE,
+        make_response, parse_song_url_response, qr_error, DeferredSetCookieCaptureGuard,
+        DEFERRED_SET_COOKIE_CAPTURE,
     };
     use serde_json::json;
     use std::ffi::{c_void, CStr};
@@ -1543,17 +1589,32 @@ mod tests {
     }
 
     #[test]
-    fn qr_set_cookie_capture_accumulates_without_applying() {
-        QR_SET_COOKIE_CAPTURE.with(|slot| {
-            *slot.borrow_mut() = Some(String::new());
-        });
+    fn deferred_set_cookie_capture_accumulates_without_applying() {
+        let guard = DeferredSetCookieCaptureGuard::start();
         assert!(capture_deferred_set_cookies("MUSIC_U=next; Path=/"));
         assert!(capture_deferred_set_cookies("__csrf=next"));
         assert!(capture_deferred_set_cookies(""));
-        let captured =
-            QR_SET_COOKIE_CAPTURE.with(|slot| slot.borrow_mut().take().unwrap_or_default());
-        assert_eq!(captured, "MUSIC_U=next; Path=/\n__csrf=next");
+        assert_eq!(guard.take(), "MUSIC_U=next; Path=/\n__csrf=next");
+        assert!(guard.take().is_empty());
         assert!(!capture_deferred_set_cookies("NMTID=ignored"));
+    }
+
+    #[test]
+    fn deferred_set_cookie_capture_guard_clears_buffer_on_drop() {
+        {
+            let _guard = DeferredSetCookieCaptureGuard::start();
+            assert!(capture_deferred_set_cookies("MUSIC_U=next"));
+            DEFERRED_SET_COOKIE_CAPTURE.with(|slot| assert!(slot.borrow().is_some()));
+        }
+        DEFERRED_SET_COOKIE_CAPTURE.with(|slot| assert!(slot.borrow().is_none()));
+        assert!(!capture_deferred_set_cookies("MUSIC_U=late"));
+    }
+
+    #[test]
+    fn deferred_set_cookie_capture_is_inactive_without_guard() {
+        DEFERRED_SET_COOKIE_CAPTURE.with(|slot| *slot.borrow_mut() = None);
+        assert!(!capture_deferred_set_cookies("MUSIC_U=next"));
+        DEFERRED_SET_COOKIE_CAPTURE.with(|slot| assert!(slot.borrow().is_none()));
     }
 
     #[test]

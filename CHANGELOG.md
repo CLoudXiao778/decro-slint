@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### 登录续期彻底修复
+
+- 修复扫码/导入 Cookie 长期不续期并在约 3 天后被清空：0.4.5 的“没有 `MUSIC_R_U` 走网页会话续期”策略是错误结论，网页续期路径从不轮换认证 Cookie，现已彻底删除并被本次修复取代；任何含 `MUSIC_U` 的会话（包括只有 7 个 Cookie、没有 `MUSIC_R_U` 的扫码登录）统一调用 `libnetease::login_refresh`（`/weapi/login/token/refresh`，保持 `ne_call_weapi` 语义，不改回 `ne_create_weapi`）
+- 续期改为事务化捕获：`login_refresh` 在同一线程延迟捕获响应 `Set-Cookie`（不直接写活 C jar、不推进 cookie epoch），`refresh_session` 在 session epoch 与 cookie epoch 均未变化时经 `cookie_policy` 过滤并合并出本地 candidate；只有 `MUSIC_U` 指纹真正变化且含非空 `__csrf` 才算续期成功（首次下发 `MUSIC_R_U` 或仅 `os`/`NMTID`/`__csrf` 变化不算），HTTP 200 无新 `MUSIC_U` 记为失败并退避
+- 失败不再误清凭证：`Failed`/`Transient`/`Skipped`/`Kept`/未轮换 `Ok` 在 `account=null` 时保留凭证按离线退避重试，只有 `NoCredentials`、独立账号检查确认失效的 `Unauthorized`，或已验证轮换后连续 3 次账号复核仍为 `null` 才清理 DPAPI/C jar/账号缓存；被拒绝但已轮换且账号校验通过的候选照常持久化并保留会话
+- `netease-refresh.txt` 只记录登录、导入或已验证续期成功时间，失败只走内存退避；启动/心跳在续期成功后对 `account=null` 做 3 次带间隔复核（350ms/500ms），网络错误保留凭证按离线处理
+- DPAPI 读取/解密/编码失败不再当成未登录：区分文件不存在/空与不可读，读取失败时保留 `netease-auth.bin`、`account.json` 与 C jar，启动返回离线并告警；UI 事件循环退出的统一路径补 `auth::persist_live_cookies()`，避免最后 15 秒窗口内的 Cookie 轮换丢失
+- 新增 `docs/session-refresh.md` 与 `AGENTS.md`“登录/续期不变量（禁止回退）”，记录协议事实（campanula#14/#20 真账号实测）、被删除的网页续期、禁止事项与回归测试清单
+
 ## 0.4.5
 
 ### 批 1/2/3 审查修复
@@ -35,7 +46,7 @@
 - 修复登录后频繁被登出：Set-Cookie 统一按 cookie epoch + 请求是否携带认证信息过滤，匿名/旧请求不能覆盖或删除 MUSIC_U/MUSIC_R_U/MUSIC_A；登录/导入/续期成功后清空旧 pending；C jar、Rust 镜像和 DPAPI 以 C jar 为持久化来源并原子保存；refresh 301 先做一次 account/get 独立确认，expire 增加 session epoch 守卫，避免并发检查清掉新登录；认证日志增加来源、请求认证状态、cookie 名与指纹（不记录值）
 - 修复启动后 UI 显示未登录但请求已是登录态：启动 restore 与心跳/窗口恢复共用 restore 锁，心跳在 restore 完成前不再抢占 session epoch；epoch 变化时改为回读当前账号和实时 cookie，heartbeat 恢复账号后同步 UI，`Unknown` 不再直接当成未登录
 - 修复有效登录态点“登录”仍请求二维码、unikey 返回 -462 后卡住：已登录时直接关闭登录框并刷新，-462 显示为可重试的人机验证提示
-- 续期按能力分流：没有 `MUSIC_R_U`（扫码登录常见）时走网页会话 Set-Cookie 续期；token 续期被 `bizCode=400` 拒绝时先持久化已轮转 cookie，再尝试网页回退；失败按 30 分钟/2 小时/6 小时退避，不再永久暂停。网页续期先用临时 jar 验证：只有 `MUSIC_U`/`MUSIC_R_U`/`MUSIC_A` 指纹真正变化且 `account/get` 仍是同一有效账号才写入 C jar/Rust 镜像/DPAPI；游客 `MUSIC_U`、仅 NMTID 变化或换号一律拒绝。日志增加请求 cookie 名、csrf 长度、os、`MUSIC_R_U` 存在性和响应 bizCode（不记录值）
+- 续期按能力分流：没有 `MUSIC_R_U`（扫码登录常见）时走网页会话 Set-Cookie 续期；token 续期被 `bizCode=400` 拒绝时先持久化已轮转 cookie，再尝试网页回退；失败按 30 分钟/2 小时/6 小时退避，不再永久暂停。网页续期先用临时 jar 验证：只有 `MUSIC_U`/`MUSIC_R_U`/`MUSIC_A` 指纹真正变化且 `account/get` 仍是同一有效账号才写入 C jar/Rust 镜像/DPAPI；游客 `MUSIC_U`、仅 NMTID 变化或换号一律拒绝。日志增加请求 cookie 名、csrf 长度、os、`MUSIC_R_U` 存在性和响应 bizCode（不记录值）（此策略已被后续登录续期彻底修复取代：MUSIC_R_U 并非续期前提，网页续期路径已移除）
 - 封面首帧同步预载只保留首页首屏（每日/雷达、推荐歌单前 8、最近/每日/新歌各前 8），推荐页 30 个封面改由后台预热；同步解码超过 120ms 即停止剩余项，避免慢盘/冷缓存拖慢启动。按同一图片的不同 `param` 尺寸回退命中磁盘缓存，并记录预载 hit/miss/skipped/耗时
 - 账号检查返回业务错误（如风控码 `-460`）时保留登录凭证按离线处理，不再当作未登录清理
 - 歌单搜索结果与歌手/专辑结果统一为相同的列表行样式（封面、标题、作者/曲数、点击打开歌单）；歌词搜索歌曲补加载封面并复用已缓存的封面尺寸

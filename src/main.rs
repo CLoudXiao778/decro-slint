@@ -10254,6 +10254,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let position = current_position(&audio, &player, &generation);
     save_player(&player, position);
     cover_cache::save_index();
+    // Unified exit path: flush any cookie rotation that arrived after the last
+    // timer tick. Logout/expiry already cleared persistence_allowed and
+    // invalidated the cookie epoch, so this can never write stale cookies back.
+    crate::auth::persist_live_cookies();
     if let Err(error) = result {
         logger::log(
             "error",

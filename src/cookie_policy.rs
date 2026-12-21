@@ -74,8 +74,8 @@ pub fn cookie_value<'a>(cookies: &'a str, expected: &str) -> Option<&'a str> {
     })
 }
 
-/// Fingerprints of only the authentication cookies. A web refresh counts as
-/// rotated only when one of these changes; NMTID/sDeviceId/__csrf churn is
+/// Fingerprints of only the authentication cookies. A token rotation counts
+/// as changed only when one of these changes; NMTID/sDeviceId/__csrf churn is
 /// not a renewed login.
 pub fn auth_cookie_fingerprints(cookies: &str) -> BTreeMap<String, String> {
     cookie_map(cookies)
