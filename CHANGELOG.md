@@ -9,6 +9,11 @@
 - 修复 `account=null` 时因退避跳过续期：心跳/窗口恢复与启动恢复的 `account=null` 分支强制尝试一次续期（仍受 `REFRESH_LOCK`、前置条件与 epoch 守卫），普通定时/心跳继续遵守 6 小时间隔与 30 分钟/2 小时/6 小时退避
 - 修正协议事实与日志：更新 `docs/session-refresh.md` 与 `AGENTS.md` 的 eapi/weapi 结论（hana-music-api PR #147 / ADR-0007 实测 web 返回 `bizCode=400`、eapi 返回 `bizCode=200` 并轮换 `MUSIC_U`；不要把 Set-Cookie Max-Age 当实际有效期，未续期会话约 72 小时失效）；日志记录实际 eapi host/path、`bizCodeRaw`/`bizCodeType`（字符串/数字）与是否轮换新 `MUSIC_U`；新增 eapi 请求构造、字符串/数字 bizCode 分类、强制刷新绕过退避回归测试
 
+### 启动速度修复
+
+- 修复启动卡顿：封面缓存改为启动时仅加载索引，目录扫描/校验/淘汰延后到窗口显示后的可取消后台任务，并消除索引 O(N²) 文件匹配
+- 封面缓存同尺寸条目免重复读头校验、无变化启动不重写索引文件；音频缓存清理移到后台并增加启动分段耗时日志（`startup phase=... elapsed_ms=...`）
+
 ## 0.4.6
 
 ### 登录续期彻底修复
