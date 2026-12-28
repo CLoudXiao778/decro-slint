@@ -5640,7 +5640,19 @@ fn load_library(
     });
 }
 
+fn log_startup_phase(origin: Instant, phase: &str) {
+    logger::log(
+        "info",
+        "startup",
+        &format!(
+            "startup phase={phase} elapsed_ms={}",
+            origin.elapsed().as_millis()
+        ),
+    );
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let startup_origin = Instant::now();
     libnetease::init();
     logger::init(paths::log_dir());
     logger::log(
@@ -5655,7 +5667,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or(0)
         ),
     );
-    paths::clean_audio_cache();
+    log_startup_phase(startup_origin, "logger_init");
+    let audio_cache_cutoff = std::time::SystemTime::now();
+    let audio_cleanup_origin = Instant::now();
+    if let Err(error) = std::thread::Builder::new()
+        .name("decro-audio-cleanup".into())
+        .spawn(move || {
+            paths::clean_audio_cache_older_than(audio_cache_cutoff);
+            logger::log(
+                "debug",
+                "startup",
+                &format!(
+                    "audio cache cleanup completed elapsed_ms={}",
+                    audio_cleanup_origin.elapsed().as_millis()
+                ),
+            );
+        })
+    {
+        logger::log(
+            "warn",
+            "startup",
+            &format!("audio cache cleanup thread failed: {error}"),
+        );
+    }
 
     let state = Arc::new(AppState::new());
     let runtime = Arc::new(
@@ -5665,6 +5699,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let ui = AppWindow::new()?;
+    log_startup_phase(startup_origin, "app_window");
     ui.set_build_label(BUILD_LABEL.into());
     watch_window_restore();
     media::start();
@@ -5697,7 +5732,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .map(|prefs| prefs.clone())
         .unwrap_or_default();
+    log_startup_phase(startup_origin, "prefs");
     cover_cache::init(snapshot.cover_cache_limit_mb as u64);
+    log_startup_phase(startup_origin, "cover_init");
     let audio = spawn_audio();
     let seek_preview: SeekPreviewSlot = Arc::new(Mutex::new(None));
     {
@@ -9791,9 +9828,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let seek_preview = seek_preview.clone();
         let mut last_audio_error: Option<String> = None;
         let mut hidden_ticks: u32 = 0;
+        let mut cover_cache_status_revision = cover_cache::status_revision();
         let timer = Timer::default();
         timer.start(TimerMode::Repeated, Duration::from_millis(120), move || {
             let Some(ui) = weak.upgrade() else { return };
+            let cover_revision = cover_cache::status_revision();
+            if cover_revision != cover_cache_status_revision {
+                cover_cache_status_revision = cover_revision;
+                let status = cover_cache::status_text();
+                if ui.get_cover_cache_status().as_str() != status.as_str() {
+                    ui.set_cover_cache_status(status.into());
+                }
+            }
 
             match media::take_command() {
                 Some(media::MediaCommand::Toggle) => toggle_playback(
@@ -10250,6 +10296,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.on_start_window_drag(|| window_chrome::begin_window_drag());
     window_chrome::install_window_hook();
     media::install_window_hook();
+    Timer::single_shot(Duration::from_millis(0), move || {
+        log_startup_phase(startup_origin, "event_loop");
+    });
+    Timer::single_shot(Duration::from_millis(250), move || {
+        let started = cover_cache::start_background_reconcile();
+        logger::log(
+            "info",
+            "cover",
+            &format!("background reconcile requested started={started}"),
+        );
+    });
+    log_startup_phase(startup_origin, "ui_run");
     let result = ui.run();
     let position = current_position(&audio, &player, &generation);
     save_player(&player, position);
