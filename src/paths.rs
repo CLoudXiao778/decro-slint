@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::SystemTime;
 
 fn data_dir_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
@@ -89,22 +90,48 @@ pub fn audio_cache_dir() -> PathBuf {
     dir
 }
 
-/// Remove leftovers from a previous run. Called once at startup before any
-/// playback begins; files of the current session are deleted track-by-track.
-pub fn clean_audio_cache() {
-    let dir = audio_cache_dir();
+fn clean_dir_older_than(dir: &Path, cutoff: SystemTime) {
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
-            let _ = fs::remove_file(entry.path());
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            if meta
+                .modified()
+                .map(|modified| modified < cutoff)
+                .unwrap_or(false)
+            {
+                let _ = fs::remove_file(path);
+            }
         }
     }
 }
 
+/// Remove leftovers from a previous run. Called on a background thread at
+/// startup; files created after `cutoff` (the process start time) are kept so
+/// the cleanup can never delete audio downloaded by the current session.
+pub fn clean_audio_cache_older_than(cutoff: SystemTime) {
+    let dir = audio_cache_dir();
+    clean_dir_older_than(&dir, cutoff);
+}
+
+/// Convenience wrapper that cleans everything already present. Startup uses
+/// [`clean_audio_cache_older_than`] with the process start time instead.
+#[allow(dead_code)]
+pub fn clean_audio_cache() {
+    clean_audio_cache_older_than(SystemTime::now());
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{probe_writable_dir, select_writable_data_dir};
+    use super::{clean_dir_older_than, probe_writable_dir, select_writable_data_dir};
     use std::fs;
     use std::path::PathBuf;
+    use std::time::{Duration, SystemTime};
 
     fn temp_test_dir(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -169,5 +196,20 @@ mod tests {
         let writable = probe_writable_dir(&path);
         let _ = fs::remove_dir_all(&root);
         assert!(!writable);
+    }
+
+    #[test]
+    fn audio_cache_cleanup_only_removes_files_older_than_cutoff() {
+        let dir = temp_test_dir("audio-clean");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("1-1.audio");
+        fs::write(&file, b"audio").unwrap();
+        let past = SystemTime::now() - Duration::from_secs(3600);
+        let future = SystemTime::now() + Duration::from_secs(3600);
+        clean_dir_older_than(&dir, past);
+        assert!(file.exists());
+        clean_dir_older_than(&dir, future);
+        assert!(!file.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
