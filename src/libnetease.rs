@@ -54,20 +54,27 @@ struct NeResp {
     err: i32,
 }
 
-/// Result of `/weapi/login/token/refresh`. `biz_code` is NetEase's real
-/// success signal (201 success, 400 rejected, 504 expired); `code` can stay
-/// 200 even when `bizCode` is 400.
+/// Result of the eapi `/api/login/token/refresh` request
+/// (`POST https://interface.music.163.com/eapi/login/token/refresh`).
+/// `biz_code` is NetEase's real success signal (200 success, 400 rejected,
+/// 504 expired) and may arrive as a JSON string (`"200"`) or number (`200`);
+/// `biz_code_raw`/`biz_code_type` preserve the original shape for diagnostics.
+/// `code` can stay 200 even when `bizCode` is 400.
 ///
-/// `request_cookies` is the jar snapshot after `ne_apply_request_strategy`
-/// and before the request; `raw_set_cookies` holds the response `Set-Cookie`
-/// lines captured on this thread (never applied to the live jar by the
-/// transport); `request_epoch` is the cookie epoch captured before sending so
-/// `auth::refresh_session` can discard results that raced a login or logout.
+/// `request_cookies` is the full live-jar snapshot before the request (the
+/// eapi request itself uses an ephemeral iPhone-identity Cookie header and
+/// does not mutate the jar); `raw_set_cookies` holds the response
+/// `Set-Cookie` lines captured on this thread (never applied to the live jar
+/// by the transport); `request_epoch` is the cookie epoch captured before
+/// sending so `auth::refresh_session` can discard results that raced a login
+/// or logout.
 #[derive(Clone, Debug)]
 pub struct RefreshReport {
     pub http_status: i64,
     pub code: i64,
     pub biz_code: Option<i64>,
+    pub biz_code_raw: Option<String>,
+    pub biz_code_type: &'static str,
     pub message: String,
     pub request_cookies: String,
     pub raw_set_cookies: String,
@@ -98,8 +105,16 @@ extern "C" {
 
     fn ne_song_url_v1(id: *const c_char, level: *const c_char) -> *mut NeResp;
     fn ne_song_like(track_id: *const c_char, like: *const c_char) -> *mut NeResp;
-    fn ne_apply_request_strategy();
     fn ne_login_refresh() -> *mut NeResp;
+    fn ne_login_refresh_build(
+        jar_cookie: *const c_char,
+        request_id: *const c_char,
+        buildver: *const c_char,
+        url_out: *mut *mut c_char,
+        cookie_out: *mut *mut c_char,
+        form_out: *mut *mut c_char,
+        json_out: *mut *mut c_char,
+    ) -> i32;
     fn ne_eapi(url: *const c_char, data: *const Jmap) -> *mut c_char;
     fn jmap_new() -> *mut Jmap;
     fn jmap_put(map: *mut Jmap, key: *const c_char, value: *const c_char);
@@ -763,41 +778,87 @@ fn value_i64(value: &Value) -> Option<i64> {
         .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
 }
 
-/// Renew `MUSIC_U` through `/weapi/login/token/refresh`.
+/// Parse a `/api/login/token/refresh` JSON body. `bizCode` may be a string
+/// (`"200"`/`"400"`) or a number (`200`/`400`); preserve both the numeric
+/// classification and the raw/type diagnostics.
+pub(crate) fn parse_login_refresh_body(
+    body: &str,
+    response_code: i64,
+) -> (i64, Option<i64>, Option<String>, &'static str, String) {
+    let json: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let code = if response_code == 0 {
+        json.get("code").and_then(value_i64).unwrap_or(0)
+    } else {
+        response_code
+    };
+    let biz_value = json.get("bizCode").or_else(|| json.get("biz_code"));
+    let biz_code = biz_value.and_then(value_i64);
+    let (biz_code_raw, biz_code_type) = match biz_value {
+        Some(Value::String(text)) => (Some(format!("\"{text}\"")), "string"),
+        Some(Value::Number(number)) => (Some(number.to_string()), "number"),
+        Some(Value::Null) | None => (None, "missing"),
+        Some(other) => (Some(other.to_string()), "other"),
+    };
+    let message = json
+        .get("message")
+        .or_else(|| json.get("msg"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    (code, biz_code, biz_code_raw, biz_code_type, message)
+}
+
+/// Renew `MUSIC_U` through the eapi mobile channel:
+/// `POST https://interface.music.163.com/eapi/login/token/refresh`.
 ///
-/// The C wrapper keeps the request cookie set verbatim (os=pc from
-/// ApplyRequestStrategy), matching the Go `LoginRefreshService`; see the
-/// comment in `vendor/libnetease/src/service/services.c`. Do not switch this
-/// back to `ne_create_weapi`: it injects os=ios/appver=9.0.65 and NetEase
-/// rejects the renewal with bizCode=400.
+/// 0.4.6 called `/weapi/login/token/refresh` (weapi + os=pc); production logs
+/// showed every attempt returning HTTP 200 / code=200 / bizCode=400 without a
+/// new MUSIC_U (30 attempts, 0 successes), so the session expired after ~72h.
+/// hana-music-api PR #147 / ADR-0007 confirmed web returns bizCode 400 while
+/// eapi (iPhone identity + eapi encryption, payload path
+/// `/api/login/token/refresh` + `header` + `e_r:false`) returns bizCode 200 and
+/// rotates `MUSIC_U` via Set-Cookie. Do not revert to weapi or the removed
+/// web-session renewal path.
 ///
 /// Invariants (see `docs/session-refresh.md`; do not regress):
 /// - Every session with `MUSIC_U` may call this endpoint, including QR/import
 ///   cookies without `MUSIC_R_U`; `MUSIC_R_U` is issued by the response, not a
 ///   prerequisite.
+/// - The eapi request uses an ephemeral iPhone identity built from the live
+///   jar snapshot and never mutates the jar's durable `os=pc`/`NMTID`.
+/// - `request_cookies` is the full live-jar snapshot before the request and
+///   serves as the candidate merge base.
 /// - Response `Set-Cookie` lines are captured on this thread and returned in
 ///   `RefreshReport::raw_set_cookies`; the transport must not mutate the live
 ///   jar. `auth::refresh_session` validates and commits a local candidate in
 ///   one epoch-guarded transaction.
 pub fn login_refresh() -> Result<RefreshReport, String> {
     init();
-    // Apply os=pc/NMTID before snapshotting the request diagnostics and the
-    // cookie epoch; the C refresh entry point applies the same idempotent
-    // strategy again.
-    unsafe { ne_apply_request_strategy() };
     let request_cookies = cookie_header();
     let request_epoch = state::cookie_epoch();
     let names = crate::cookie_policy::cookie_names(&request_cookies);
     let csrf_len = crate::cookie_policy::cookie_value(&request_cookies, "__csrf")
-        .map(str::len)
+        .map(|value| value.len())
         .unwrap_or(0);
-    let os = crate::cookie_policy::cookie_value(&request_cookies, "os").unwrap_or("-");
-    let music_r_u = crate::cookie_policy::cookie_value(&request_cookies, "MUSIC_R_U").is_some();
+    let has_value = |name: &str| {
+        crate::cookie_policy::cookie_value(&request_cookies, name)
+            .is_some_and(|value| !value.trim().is_empty())
+    };
+    let music_u = has_value("MUSIC_U");
+    let music_r_u = has_value("MUSIC_R_U");
+    let nmtid = has_value("NMTID");
+    let device_id_source = if has_value("deviceId") {
+        "deviceId"
+    } else if has_value("sDeviceId") {
+        "sDeviceId"
+    } else {
+        "missing"
+    };
     crate::logger::log(
         "info",
         "auth",
         &format!(
-            "refresh request path=/weapi/login/token/refresh body=[csrf_token] cookie_names=[{}] csrf_len={csrf_len} os={os} music_r_u={music_r_u}",
+            "refresh request protocol=eapi host=interface.music.163.com path=/eapi/login/token/refresh api_path=/api/login/token/refresh body=[header,e_r] cookie_names=[{}] csrf_len={csrf_len} music_u={music_u} music_r_u={music_r_u} nmtid={nmtid} device_id_source={device_id_source}",
             names.join(",")
         ),
     );
@@ -808,27 +869,13 @@ pub fn login_refresh() -> Result<RefreshReport, String> {
     if http_status == 0 && !err.is_empty() {
         return Err(err);
     }
-    let json: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-    let code = if code == 0 {
-        json.get("code").and_then(value_i64).unwrap_or(0)
-    } else {
-        code
-    };
-    let biz_code = json
-        .get("bizCode")
-        .and_then(value_i64)
-        .or_else(|| json.get("biz_code").and_then(value_i64));
-    let message = json
-        .get("message")
-        .or_else(|| json.get("msg"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let (code, biz_code, biz_code_raw, biz_code_type, message) =
+        parse_login_refresh_body(&body, code);
     crate::logger::log(
         "debug",
         "auth",
         &format!(
-            "refresh response http={http_status} code={code} bizCode={} body_len={} captured_set_cookie_lines={}",
+            "refresh response http={http_status} code={code} bizCode={} bizCodeType={biz_code_type} body_len={} captured_set_cookie_lines={}",
             biz_code
                 .map(|value| value.to_string())
                 .unwrap_or_else(|| "-".to_string()),
@@ -843,6 +890,8 @@ pub fn login_refresh() -> Result<RefreshReport, String> {
         http_status,
         code,
         biz_code,
+        biz_code_raw,
+        biz_code_type,
         message,
         request_cookies,
         raw_set_cookies,
@@ -1426,11 +1475,181 @@ unsafe fn alloc_c_string(value: &str) -> *mut c_char {
 mod tests {
     use super::{
         append_limited, capture_deferred_set_cookies, decro_free, is_transport_error,
-        make_response, parse_song_url_response, qr_error, DeferredSetCookieCaptureGuard,
-        DEFERRED_SET_COOKIE_CAPTURE,
+        make_response, ne_login_refresh_build, parse_login_refresh_body, parse_song_url_response,
+        qr_error, take_c_string, DeferredSetCookieCaptureGuard, DEFERRED_SET_COOKIE_CAPTURE,
     };
     use serde_json::json;
-    use std::ffi::{c_void, CStr};
+    use std::ffi::{c_void, CStr, CString};
+    use std::ptr;
+
+    fn build_eapi_refresh_request(
+        jar: &str,
+        request_id: &str,
+        buildver: &str,
+    ) -> (String, String, String, String) {
+        let jar = CString::new(jar).unwrap();
+        let request_id = CString::new(request_id).unwrap();
+        let buildver = CString::new(buildver).unwrap();
+        let mut url = ptr::null_mut();
+        let mut cookie = ptr::null_mut();
+        let mut form = ptr::null_mut();
+        let mut plain = ptr::null_mut();
+        let rc = unsafe {
+            ne_login_refresh_build(
+                jar.as_ptr(),
+                request_id.as_ptr(),
+                buildver.as_ptr(),
+                &mut url,
+                &mut cookie,
+                &mut form,
+                &mut plain,
+            )
+        };
+        assert_eq!(rc, 0);
+        unsafe {
+            (
+                take_c_string(url),
+                take_c_string(cookie),
+                take_c_string(form),
+                take_c_string(plain),
+            )
+        }
+    }
+
+    #[test]
+    fn eapi_refresh_request_uses_interface_host_iphone_identity_and_stable_device_id() {
+        let jar = "MUSIC_A_T=a; MUSIC_R_T=r; MUSIC_U=old-u; NMTID=nmtid-value; __csrf=csrf-token; os=pc; sDeviceId=0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+        let (url, cookie, form, plain) =
+            build_eapi_refresh_request(jar, "1700000000000_0042", "1700000000");
+        assert_eq!(
+            url,
+            "https://interface.music.163.com/eapi/login/token/refresh"
+        );
+        assert!(!url.contains("/weapi/"));
+        assert!(url.starts_with("https://interface.music.163.com/"));
+        let payload: serde_json::Value = serde_json::from_str(&plain).unwrap();
+        assert_eq!(payload["e_r"], json!(false));
+        let header = payload["header"].as_object().unwrap();
+        assert_eq!(
+            header.get("os").and_then(|value| value.as_str()),
+            Some("iPhone OS")
+        );
+        assert_eq!(
+            header.get("osver").and_then(|value| value.as_str()),
+            Some("27.0")
+        );
+        assert_eq!(
+            header.get("appver").and_then(|value| value.as_str()),
+            Some("9.6.20")
+        );
+        assert_eq!(
+            header.get("channel").and_then(|value| value.as_str()),
+            Some("distribution")
+        );
+        assert_eq!(
+            header.get("deviceId").and_then(|value| value.as_str()),
+            Some("0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF")
+        );
+        assert_eq!(
+            header.get("__csrf").and_then(|value| value.as_str()),
+            Some("csrf-token")
+        );
+        assert_eq!(
+            header.get("MUSIC_U").and_then(|value| value.as_str()),
+            Some("old-u")
+        );
+        assert_eq!(
+            header.get("requestId").and_then(|value| value.as_str()),
+            Some("1700000000000_0042")
+        );
+        assert_eq!(
+            header.get("buildver").and_then(|value| value.as_str()),
+            Some("1700000000")
+        );
+        assert!(cookie.contains("os=iPhone%20OS"));
+        assert!(cookie.contains("osver=27.0"));
+        assert!(cookie.contains("appver=9.6.20"));
+        assert!(cookie.contains("channel=distribution"));
+        assert!(cookie
+            .contains("deviceId=0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"));
+        assert!(cookie.contains("__csrf=csrf-token"));
+        assert!(cookie.contains("MUSIC_U=old-u"));
+        assert!(cookie.contains("NMTID=nmtid-value"));
+        assert!(!cookie.contains("os=pc"));
+        assert!(!cookie.contains("sDeviceId="));
+        assert!(!cookie.contains("MUSIC_A_T="));
+        assert!(form.starts_with("params="));
+        let params = &form["params=".len()..];
+        assert!(!params.is_empty());
+        assert!(params
+            .chars()
+            .all(|character| character.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn eapi_refresh_request_prefers_device_id_and_omits_absent_auth_cookies() {
+        let jar =
+            "MUSIC_U=u; __csrf=c; deviceId=stable-device-id; sDeviceId=fallback-device-id; os=pc";
+        let (_url, cookie, _form, plain) =
+            build_eapi_refresh_request(jar, "1700000000000_0001", "1700000000");
+        assert!(cookie.contains("deviceId=stable-device-id"));
+        assert!(!cookie.contains("fallback-device-id"));
+        assert!(!cookie.contains("NMTID="));
+        assert!(!cookie.contains("MUSIC_A="));
+        let payload: serde_json::Value = serde_json::from_str(&plain).unwrap();
+        assert!(payload["header"].get("MUSIC_A").is_none());
+        assert!(payload["header"].get("MUSIC_U").is_some());
+    }
+
+    #[test]
+    fn eapi_refresh_cookie_header_percent_encodes_values() {
+        let jar = "MUSIC_U=a+b/c=; __csrf=c s; NMTID=n%1; sDeviceId=dev";
+        let (_url, cookie, _form, _plain) =
+            build_eapi_refresh_request(jar, "1700000000000_0002", "1700000000");
+        assert!(cookie.contains("MUSIC_U=a%2Bb%2Fc%3D"));
+        assert!(cookie.contains("__csrf=c%20s"));
+        assert!(cookie.contains("NMTID=n%251"));
+        assert!(cookie.contains("os=iPhone%20OS"));
+    }
+
+    #[test]
+    fn parses_string_and_numeric_biz_codes_for_refresh() {
+        let (code, biz, raw, kind, message) =
+            parse_login_refresh_body(r#"{"code":200,"bizCode":"200"}"#, 0);
+        assert_eq!(code, 200);
+        assert_eq!(biz, Some(200));
+        assert_eq!(raw.as_deref(), Some("\"200\""));
+        assert_eq!(kind, "string");
+        assert_eq!(message, "");
+
+        let (_, biz, raw, kind, _) = parse_login_refresh_body(r#"{"code":200,"bizCode":200}"#, 0);
+        assert_eq!(biz, Some(200));
+        assert_eq!(raw.as_deref(), Some("200"));
+        assert_eq!(kind, "number");
+
+        let (_, biz, raw, kind, _) =
+            parse_login_refresh_body(r#"{"code":200,"bizCode":"400","message":"rejected"}"#, 0);
+        assert_eq!(biz, Some(400));
+        assert_eq!(raw.as_deref(), Some("\"400\""));
+        assert_eq!(kind, "string");
+
+        let (_, biz, raw, kind, _) = parse_login_refresh_body(r#"{"code":200,"bizCode":400}"#, 0);
+        assert_eq!(biz, Some(400));
+        assert_eq!(raw.as_deref(), Some("400"));
+        assert_eq!(kind, "number");
+
+        let (code, biz, raw, kind, _) = parse_login_refresh_body(r#"{"biz_code":"504"}"#, 0);
+        assert_eq!(code, 0);
+        assert_eq!(biz, Some(504));
+        assert_eq!(raw.as_deref(), Some("\"504\""));
+        assert_eq!(kind, "string");
+
+        let (code, biz, raw, kind, _) = parse_login_refresh_body("not-json", 301);
+        assert_eq!(code, 301);
+        assert_eq!(biz, None);
+        assert!(raw.is_none());
+        assert_eq!(kind, "missing");
+    }
 
     #[test]
     fn qr_462_is_reported_as_a_retryable_challenge() {

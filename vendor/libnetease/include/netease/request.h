@@ -117,6 +117,28 @@ ne_resp *ne_call_linuxapi(const char *url, jmap *data,
  * is merged INTO `data` (ownership taken by the call). */
 ne_resp *ne_call_eapi(const char *url, const char *eapi_path, jmap *data);
 
+/* Pure builder for the eapi `/api/login/token/refresh` request (2026-12).
+ * Web/weapi `/weapi/login/token/refresh` is rejected by NetEase with
+ * HTTP 200 / bizCode=400 and never rotates MUSIC_U; the mobile eapi channel
+ * is required. Builds the interface.music.163.com/eapi/login/token/refresh
+ * URL, the URL-encoded iPhone-identity Cookie header, the form body
+ * (`params=<AES-ECB hex>`) and the plaintext payload JSON from a full jar
+ * cookie header WITHOUT mutating the global jar. Deterministic given
+ * request_id/buildver; returns 0 on success. All outputs are malloc'd and
+ * owned by the caller. */
+int ne_login_refresh_build(const char *jar_cookie,
+                           const char *request_id,
+                           const char *buildver,
+                           char **url_out,
+                           char **cookie_out,
+                           char **form_out,
+                           char **json_out);
+
+/* POST the eapi login token refresh using the live jar snapshot. Does not
+ * mutate the jar (no os=pc/NMTID strategy write). The transport must run
+ * with the caller's deferred Set-Cookie capture active (see libnetease.rs). */
+ne_resp *ne_call_login_refresh_eapi(void);
+
 /* util.ApplyRequestStrategy — inject os=pc + FIXED fake NMTID into the jar.
  * The fake NMTID is dropped AT THE JAR BOUNDARY (filterJar.SetCookies), so it
  * never reaches memory, disk, or the wire — only os=pc actually takes effect.

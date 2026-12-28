@@ -817,6 +817,200 @@ void ne_apply_request_strategy(void) {
     jar_unlock();
 }
 
+/* ── eapi login token refresh ─────────────────────────────────────────────
+ *
+ * 2026-12 取证：`/weapi/login/token/refresh` 对真实账号稳定返回
+ * HTTP 200 / code=200 / bizCode=400，Set-Cookie 不下发新 MUSIC_U；必须走
+ * eapi：https://interface.music.163.com/eapi/login/token/refresh。
+ * 请求构造对齐 hana-music-api PR #147 / ADR-0007 的 eapi profile：
+ *   - eapi 加密路径 /api/login/token/refresh，payload {e_r:false, header:{...}}
+ *   - iPhone 身份：os=iPhone OS、osver=27.0、appver=9.6.20、
+ *     channel=distribution；UA 为 NeteaseMusic 9.6.20/7636 (iPhone; ...)
+ *   - Cookie 头由 header 条目 URL 编码拼接（+ NMTID 若 jar 有），不修改活 jar
+ *   - deviceId 优先取 jar deviceId，否则用稳定的 sDeviceId，避免每次随机
+ * 这些请求头/加密组合来自真账号对照实测；不要回退到 weapi。 */
+#define NE_EAPI_REFRESH_HOST "https://interface.music.163.com"
+#define NE_EAPI_REFRESH_API_PATH "/api/login/token/refresh"
+#define NE_EAPI_REFRESH_URL NE_EAPI_REFRESH_HOST "/eapi/login/token/refresh"
+#define NE_EAPI_REFRESH_UA \
+    "NeteaseMusic 9.6.20/7636 (iPhone; iOS 27.0; zh_CN)"
+
+typedef struct {
+    char *p;
+    size_t len, cap;
+} ne_eapi_buf;
+
+static void eapi_buf_init(ne_eapi_buf *b) {
+    b->cap = 64;
+    b->len = 0;
+    b->p = ne_xmalloc(b->cap);
+    b->p[0] = '\0';
+}
+
+static void eapi_buf_add(ne_eapi_buf *b, const char *s) {
+    size_t n = strlen(s);
+    while (b->len + n + 1 > b->cap) {
+        b->cap *= 2;
+        b->p = ne_xrealloc(b->p, b->cap);
+    }
+    memcpy(b->p + b->len, s, n);
+    b->len += n;
+    b->p[b->len] = '\0';
+}
+
+/* encodeURIComponent-compatible escaping for eapi header cookie values. */
+static char *eapi_url_encode(const char *s) {
+    static const char hex[] = "0123456789ABCDEF";
+    size_t n = strlen(s);
+    char *out = ne_xmalloc(n * 3 + 1);
+    char *p = out;
+    for (const unsigned char *q = (const unsigned char *)s; *q; q++) {
+        unsigned char c = *q;
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' ||
+            c == '~') {
+            *p++ = (char)c;
+        } else {
+            *p++ = '%';
+            *p++ = hex[c >> 4];
+            *p++ = hex[c & 15];
+        }
+    }
+    *p = '\0';
+    return out;
+}
+
+static void eapi_cookie_add(ne_eapi_buf *b, int *first, const char *name,
+                            const char *value) {
+    char *encoded = eapi_url_encode(value ? value : "");
+    if (!*first) eapi_buf_add(b, "; ");
+    *first = 0;
+    eapi_buf_add(b, name);
+    eapi_buf_add(b, "=");
+    eapi_buf_add(b, encoded);
+    free(encoded);
+}
+
+int ne_login_refresh_build(const char *jar_cookie,
+                           const char *request_id,
+                           const char *buildver,
+                           char **url_out,
+                           char **cookie_out,
+                           char **form_out,
+                           char **json_out) {
+    if (!url_out || !cookie_out || !form_out || !json_out) return -1;
+    *url_out = NULL;
+    *cookie_out = NULL;
+    *form_out = NULL;
+    *json_out = NULL;
+
+    ne_jar *jar = ne_jar_new();
+    if (jar_cookie && *jar_cookie) ne_jar_merge_cookie_str(jar, jar_cookie);
+
+    const char *csrf = ne_jar_get(jar, "__csrf");
+    if (!csrf) csrf = "";
+    const char *music_u = ne_jar_get(jar, "MUSIC_U");
+    if (!music_u) music_u = "";
+    const char *music_a = ne_jar_get(jar, "MUSIC_A");
+    if (!music_a) music_a = "";
+    const char *nmtid = ne_jar_get(jar, "NMTID");
+    if (!nmtid) nmtid = "";
+    const char *device_id = ne_jar_get(jar, "deviceId");
+    if (!device_id || !*device_id) device_id = ne_jar_get(jar, "sDeviceId");
+    if (!device_id) device_id = "";
+    if (!request_id) request_id = "";
+    if (!buildver) buildver = "";
+
+    jmap *header = jmap_new();
+    jmap_put(header, "__csrf", csrf);
+    jmap_put(header, "deviceId", device_id);
+    jmap_put(header, "requestId", request_id);
+    jmap_put(header, "appver", "9.6.20");
+    jmap_put(header, "buildver", buildver);
+    jmap_put(header, "channel", "distribution");
+    jmap_put(header, "mobilename", "");
+    jmap_put(header, "os", "iPhone OS");
+    jmap_put(header, "osver", "27.0");
+    jmap_put(header, "resolution", "1920x1080");
+    jmap_put(header, "versioncode", "140");
+    if (*music_a) jmap_put(header, "MUSIC_A", music_a);
+    if (*music_u) jmap_put(header, "MUSIC_U", music_u);
+
+    jmap *payload = jmap_new();
+    jmap_put_bool(payload, "e_r", 0);
+    jmap_put_map(payload, "header", header);
+    char *json = jmap_marshal(payload);
+    char *params = ne_eapi(NE_EAPI_REFRESH_API_PATH, payload);
+    jmap_free(payload);
+    if (!json || !params) {
+        free(json);
+        free(params);
+        ne_jar_free(jar);
+        return -1;
+    }
+    const char *kv[2] = {"params", params};
+    char *form = ne_http_form_encode(kv, 1);
+    free(params);
+    if (!form) {
+        free(json);
+        ne_jar_free(jar);
+        return -1;
+    }
+
+    ne_eapi_buf cookie;
+    eapi_buf_init(&cookie);
+    int first = 1;
+    eapi_cookie_add(&cookie, &first, "__csrf", csrf);
+    eapi_cookie_add(&cookie, &first, "deviceId", device_id);
+    eapi_cookie_add(&cookie, &first, "requestId", request_id);
+    eapi_cookie_add(&cookie, &first, "appver", "9.6.20");
+    eapi_cookie_add(&cookie, &first, "buildver", buildver);
+    eapi_cookie_add(&cookie, &first, "channel", "distribution");
+    eapi_cookie_add(&cookie, &first, "mobilename", "");
+    eapi_cookie_add(&cookie, &first, "os", "iPhone OS");
+    eapi_cookie_add(&cookie, &first, "osver", "27.0");
+    eapi_cookie_add(&cookie, &first, "resolution", "1920x1080");
+    eapi_cookie_add(&cookie, &first, "versioncode", "140");
+    if (*nmtid) eapi_cookie_add(&cookie, &first, "NMTID", nmtid);
+    if (*music_a) eapi_cookie_add(&cookie, &first, "MUSIC_A", music_a);
+    if (*music_u) eapi_cookie_add(&cookie, &first, "MUSIC_U", music_u);
+    ne_jar_free(jar);
+
+    *url_out = ne_xstrdup(NE_EAPI_REFRESH_URL);
+    *cookie_out = cookie.p;
+    *form_out = form;
+    *json_out = json;
+    return 0;
+}
+
+ne_resp *ne_call_login_refresh_eapi(void) {
+    char *jar_cookie = jar_cookie_header_alloc();
+    char request_id[64];
+    char buildver[32];
+    snprintf(request_id, sizeof request_id, "%lld_%04u",
+             (long long)ne_now_ms(), (unsigned)ne_rand_below(1000));
+    snprintf(buildver, sizeof buildver, "%lld", (long long)ne_now_unix());
+
+    char *url = NULL, *cookie = NULL, *form = NULL, *json = NULL;
+    int rc = ne_login_refresh_build(jar_cookie, request_id, buildver, &url,
+                                    &cookie, &form, &json);
+    free(jar_cookie);
+    if (rc != 0) {
+        free(url);
+        free(cookie);
+        free(form);
+        free(json);
+        return encode_failed_resp();
+    }
+    free(json);
+    ne_resp *r = finish_post_retry(url, form, cookie, NE_EAPI_REFRESH_UA);
+    free(url);
+    free(cookie);
+    free(form);
+    callweapi_validate_body(r);
+    return r;
+}
+
 char *ne_generate_chain_id(void) {
     jar_lock();
     if (!g_jar) init_jar_locked();

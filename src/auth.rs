@@ -1,10 +1,12 @@
 //! Login/session persistence and token renewal.
 //!
 //! Invariants (see `docs/session-refresh.md`; do not regress):
-//! - Token renewal always uses `libnetease::login_refresh()`
-//!   (`/weapi/login/token/refresh`) for every session with `MUSIC_U`,
-//!   including QR/import cookies that have no `MUSIC_R_U`. `MUSIC_R_U` is
-//!   issued by the refresh response; it is not a prerequisite.
+//! - Token renewal always uses `libnetease::login_refresh()` (eapi
+//!   `POST https://interface.music.163.com/eapi/login/token/refresh`) for
+//!   every session with `MUSIC_U`, including QR/import cookies that have no
+//!   `MUSIC_R_U`. `MUSIC_R_U` is issued by the refresh response; it is not a
+//!   prerequisite. Web/weapi `/weapi/login/token/refresh` returns
+//!   `bizCode=400` without a new `MUSIC_U` and must not be used.
 //! - Only a response that rotates `MUSIC_U` (new fingerprint plus a non-empty
 //!   `__csrf`) counts as a successful renewal. A 200 without a new `MUSIC_U`
 //!   is a failure.
@@ -275,8 +277,9 @@ fn cookie_map(cookies: &str) -> BTreeMap<String, String> {
 /// Fill a missing `__csrf` for a QR-login or imported candidate before its
 /// first validation. This plain web GET is **not** token renewal and must
 /// never be called from `refresh_session`: renewal always goes through
-/// `libnetease::login_refresh` (`/weapi/login/token/refresh`), which works for
-/// QR/import cookies without `MUSIC_R_U` (see `docs/session-refresh.md`).
+/// `libnetease::login_refresh` (eapi
+/// `https://interface.music.163.com/eapi/login/token/refresh`), which works
+/// for QR/import cookies without `MUSIC_R_U` (see `docs/session-refresh.md`).
 async fn refresh_session_cookies(state: &AppState, cookies: &str) -> String {
     let mut jar = cookie_map(cookies);
     let request_epoch = crate::state::cookie_epoch();
@@ -795,7 +798,8 @@ fn classify_refresh(http_status: i64, code: i64, biz_code: Option<i64>) -> Refre
     }
 }
 
-/// Whether a session is allowed to call `/weapi/login/token/refresh`.
+/// Whether a session is allowed to call the eapi token refresh
+/// (`https://interface.music.163.com/eapi/login/token/refresh`).
 ///
 /// `MUSIC_R_U` is intentionally not checked: QR-login and imported cookies
 /// usually lack it, and NetEase issues it from the refresh response itself.
@@ -1061,7 +1065,34 @@ fn commit_refreshed_cookies(
     Some(persisted)
 }
 
-/// Renew the login token through `/weapi/login/token/refresh` for every
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefreshSchedule {
+    /// Normal 6h cadence: respects failure backoff.
+    Scheduled,
+    /// An independent account check already returned `null` (heartbeat or
+    /// startup restore), so waiting out routine failure backoff can miss the
+    /// renewal window. Still respects the refresh lock, precondition and
+    /// session/cookie epoch guards.
+    ForcedAfterNullAccount,
+}
+
+impl RefreshSchedule {
+    fn bypasses_backoff(self) -> bool {
+        matches!(self, Self::ForcedAfterNullAccount)
+    }
+}
+
+fn refresh_backoff_blocks(
+    schedule: RefreshSchedule,
+    failures: u32,
+    backoff_until: u64,
+    now: u64,
+) -> bool {
+    !schedule.bypasses_backoff() && failures > 0 && backoff_until > now
+}
+
+/// Renew the login token through the eapi mobile channel
+/// `POST https://interface.music.163.com/eapi/login/token/refresh` for every
 /// session with `MUSIC_U` (QR/import cookies included; `MUSIC_R_U` is not a
 /// prerequisite). See `docs/session-refresh.md` for the invariants.
 ///
@@ -1071,6 +1102,19 @@ fn commit_refreshed_cookies(
 /// are classified so a network blip, a rejected request or a 200 without a new
 /// `MUSIC_U` never looks like a real logout or clears credentials.
 pub async fn refresh_session(state: &AppState) -> SessionRefresh {
+    refresh_session_with_schedule(state, RefreshSchedule::Scheduled).await
+}
+
+/// `account=null` is an explicit signal from an independent account check;
+/// try one renewal even if a previous failure left routine backoff active.
+async fn refresh_session_forced(state: &AppState) -> SessionRefresh {
+    refresh_session_with_schedule(state, RefreshSchedule::ForcedAfterNullAccount).await
+}
+
+async fn refresh_session_with_schedule(
+    state: &AppState,
+    schedule: RefreshSchedule,
+) -> SessionRefresh {
     let initial = current_cookies(state);
     if refresh_precondition(&initial) == RefreshPrecondition::NoCredentials {
         crate::logger::log("debug", "auth", "refresh skipped: no MUSIC_U auth cookie");
@@ -1081,18 +1125,28 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
         return SessionRefresh::Skipped;
     };
     let now = unix_seconds();
+    let failures = REFRESH_FAILURES.load(Ordering::Relaxed);
     let backoff_until = REFRESH_BACKOFF_UNTIL.load(Ordering::Relaxed);
-    if REFRESH_FAILURES.load(Ordering::Relaxed) > 0 && backoff_until > now {
+    if refresh_backoff_blocks(schedule, failures, backoff_until, now) {
         crate::logger::log(
             "debug",
             "auth",
             &format!(
-                "refresh skipped: backoff remaining={}s failures={}",
-                backoff_until.saturating_sub(now),
-                REFRESH_FAILURES.load(Ordering::Relaxed)
+                "refresh skipped: backoff remaining={}s failures={failures}",
+                backoff_until.saturating_sub(now)
             ),
         );
         return SessionRefresh::Skipped;
+    }
+    if schedule.bypasses_backoff() && failures > 0 && backoff_until > now {
+        crate::logger::log(
+            "info",
+            "auth",
+            &format!(
+                "refresh forced after account=null: bypassing backoff remaining={}s failures={failures}",
+                backoff_until.saturating_sub(now)
+            ),
+        );
     }
     let (before, epoch) = {
         let _auth = crate::state::lock_auth_commit();
@@ -1173,13 +1227,15 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
         "info",
         "auth",
         &format!(
-            "refresh response http={} code={} bizCode={} message={}",
+            "refresh response http={} code={} bizCode={} bizCodeRaw={} bizCodeType={} message={}",
             report.http_status,
             report.code,
             report
                 .biz_code
                 .map(|value| value.to_string())
                 .unwrap_or_else(|| "-".to_string()),
+            report.biz_code_raw.as_deref().unwrap_or("-"),
+            report.biz_code_type,
             message
         ),
     );
@@ -1195,9 +1251,10 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
         "auth",
         &format!("set-cookie source=refresh-token {}", filtered.summary()),
     );
+    let rotated = refresh_rotation_succeeded(&request_cookies, &candidate);
     match classify_refresh(report.http_status, report.code, report.biz_code) {
         RefreshClass::Ok => {
-            if !refresh_rotation_succeeded(&request_cookies, &candidate) {
+            if !rotated {
                 crate::logger::log(
                     "warn",
                     "auth",
@@ -1256,15 +1313,17 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
                 "warn",
                 "auth",
                 &format!(
-                    "refresh rejected code={} bizCode={:?} message={message}",
-                    report.code, report.biz_code
+                    "refresh rejected code={} bizCodeRaw={} bizCodeType={} rotated={rotated} message={message}",
+                    report.code,
+                    report.biz_code_raw.as_deref().unwrap_or("-"),
+                    report.biz_code_type
                 ),
             );
             // The endpoint may still have rotated MUSIC_U before rejecting the
             // request. Validate that candidate quietly against the same account
             // and persist it only when it is provably valid; no live jar was
             // touched, so nothing needs to be rolled back.
-            if refresh_rotation_succeeded(&request_cookies, &candidate) {
+            if rotated {
                 let expected_account = state.account();
                 let validated = fetch_account_quiet(state, &candidate).await;
                 if state.session_epoch() != epoch
@@ -1341,8 +1400,9 @@ pub async fn refresh_session(state: &AppState) -> SessionRefresh {
                 "warn",
                 "auth",
                 &format!(
-                    "refresh unauthorized code={} bizCode={:?}; checking account independently",
-                    report.code, report.biz_code
+                    "refresh unauthorized code={} bizCodeRaw={} rotated={rotated}; checking account independently",
+                    report.code,
+                    report.biz_code_raw.as_deref().unwrap_or("-")
                 ),
             );
             // A refresh 301/504/401 can mean an invalid token, but the request
@@ -1597,7 +1657,7 @@ async fn refresh_after_null_account(
         "auth",
         &format!("{context}: account=null; attempting refresh"),
     );
-    let refresh = refresh_session(state).await;
+    let refresh = refresh_session_forced(state).await;
     if state.session_epoch() != epoch || SESSION_EXPIRED.load(Ordering::Relaxed) {
         return;
     }
@@ -2406,7 +2466,7 @@ pub async fn auth_status(state: &AppState) -> SessionStatus {
         // valid. Try one refresh before showing the login dialog.
         if has_auth_cookie(&cookies) {
             crate::logger::log("info", "auth", "restore null; attempting refresh");
-            match refresh_session(state).await {
+            match refresh_session_forced(state).await {
                 SessionRefresh::Ok { .. } => {
                     let refreshed = || {
                         let live = current_cookies(state);
@@ -2721,10 +2781,11 @@ mod tests {
     use super::{
         build_refresh_candidate, classify_account_payload, classify_cookie_file, classify_refresh,
         classify_restore_outcome, cookie_summary, expire_allowed, has_cookie,
-        normalize_cookie_input, null_account_outcome, recovery_write_allowed, refresh_backoff_secs,
-        refresh_precondition, refresh_rotation_succeeded, resolve_status_after_race,
-        rotation_validation_matches, should_clear_session_expired, status_after_expire_attempt,
-        NullAccountOutcome, RefreshClass, RefreshPrecondition, SavedCookiesOutcome, SessionRefresh,
+        normalize_cookie_input, null_account_outcome, recovery_write_allowed,
+        refresh_backoff_blocks, refresh_backoff_secs, refresh_precondition,
+        refresh_rotation_succeeded, resolve_status_after_race, rotation_validation_matches,
+        should_clear_session_expired, status_after_expire_attempt, NullAccountOutcome,
+        RefreshClass, RefreshPrecondition, RefreshSchedule, SavedCookiesOutcome, SessionRefresh,
         SessionStatus,
     };
     use crate::state::Account;
@@ -2951,6 +3012,99 @@ mod tests {
         assert_eq!(classify_refresh(0, 520, None), RefreshClass::Transient);
         assert_eq!(classify_refresh(503, 503, None), RefreshClass::Transient);
         assert_eq!(classify_refresh(200, 400, None), RefreshClass::Failed);
+    }
+
+    #[test]
+    fn parses_and_classifies_string_and_numeric_refresh_biz_codes() {
+        let cases = [
+            (
+                r#"{"code":200,"bizCode":"200"}"#,
+                RefreshClass::Ok,
+                "string",
+                Some(200),
+            ),
+            (
+                r#"{"code":200,"bizCode":200}"#,
+                RefreshClass::Ok,
+                "number",
+                Some(200),
+            ),
+            (
+                r#"{"code":200,"bizCode":"400"}"#,
+                RefreshClass::Failed,
+                "string",
+                Some(400),
+            ),
+            (
+                r#"{"code":200,"bizCode":400}"#,
+                RefreshClass::Failed,
+                "number",
+                Some(400),
+            ),
+        ];
+        for (body, expected, kind, raw_code) in cases {
+            let (code, biz_code, raw, biz_type, message) =
+                crate::libnetease::parse_login_refresh_body(body, 0);
+            assert_eq!(code, 200);
+            assert_eq!(biz_code, raw_code);
+            assert!(raw.is_some());
+            assert_eq!(biz_type, kind);
+            assert!(message.is_empty());
+            assert_eq!(classify_refresh(200, code, biz_code), expected);
+        }
+        let (code, biz_code, raw, kind, _) =
+            crate::libnetease::parse_login_refresh_body(r#"{"code":200,"bizCode":"504"}"#, 0);
+        assert_eq!(code, 200);
+        assert_eq!(biz_code, Some(504));
+        assert!(raw.as_deref().unwrap().contains("504"));
+        assert_eq!(kind, "string");
+        assert_eq!(
+            classify_refresh(200, code, biz_code),
+            RefreshClass::Unauthorized
+        );
+    }
+
+    #[test]
+    fn forced_null_account_refresh_bypasses_backoff_but_scheduled_respects_it() {
+        let now = 1_000;
+        assert!(RefreshSchedule::ForcedAfterNullAccount.bypasses_backoff());
+        assert!(!RefreshSchedule::Scheduled.bypasses_backoff());
+        assert!(refresh_backoff_blocks(
+            RefreshSchedule::Scheduled,
+            1,
+            now + 1,
+            now
+        ));
+        assert!(refresh_backoff_blocks(
+            RefreshSchedule::Scheduled,
+            3,
+            now + 21_600,
+            now
+        ));
+        assert!(!refresh_backoff_blocks(
+            RefreshSchedule::ForcedAfterNullAccount,
+            3,
+            now + 21_600,
+            now
+        ));
+        assert!(!refresh_backoff_blocks(
+            RefreshSchedule::Scheduled,
+            0,
+            now + 21_600,
+            now
+        ));
+        assert!(!refresh_backoff_blocks(
+            RefreshSchedule::Scheduled,
+            1,
+            now,
+            now
+        ));
+        assert!(!refresh_backoff_blocks(
+            RefreshSchedule::ForcedAfterNullAccount,
+            1,
+            now,
+            now
+        ));
     }
 
     fn account() -> Account {

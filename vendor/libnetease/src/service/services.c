@@ -585,27 +585,19 @@ ne_resp *ne_login_cellphone_captcha(const char *phone, const char *captcha,
     return r;
 }
 
-/* login_refresh_service.go — ApplyRequestStrategy + csrf, CallWeapi.
+/* LoginRefreshService — mobile eapi channel.
  *
- * The Go service uses util.CallWeapi, which sends the jar cookies verbatim
- * (including the os=pc cookie set by ApplyRequestStrategy). The C port used
- * ne_create_weapi here, whose post_common() injects os=ios/appver=9.0.65 and
- * therefore overwrote os=pc. NetEase's refresh endpoint rejects that request
- * with bizCode=400, so the call looked successful (code=200) but never renewed
- * anything. Keep the CallWeapi semantics. */
+ * 2026-12 取证：`/weapi/login/token/refresh`（即使带 os=pc、保持 CallWeapi
+ * 语义）对真实账号始终返回 HTTP 200 / code=200 / bizCode=400，Set-Cookie
+ * 不下发新的 MUSIC_U，30 次日志尝试 0 成功；未续期会话约 72h 后在服务端
+ * 失效。hana-music-api PR #147 / ADR-0007 实测对照：web 通道返回
+ * bizCode:"400"，eapi（iPhone 身份）返回 bizCode:"200" 并通过 Set-Cookie
+ * 轮换新的 MUSIC_U。因此续期必须走 request.c 的 ne_call_login_refresh_eapi()：
+ * POST https://interface.music.163.com/eapi/login/token/refresh，
+ * eapi 加密（/api/login/token/refresh + header + e_r:false），iPhone 身份，
+ * 请求 Cookie 由活 jar 快照按 URL 编码构造，且不写活 jar 的 os/NMTID。 */
 ne_resp *ne_login_refresh(void) {
-    ne_apply_request_strategy();
-    /* Private copy under the jar lock: a concurrent reload/import/clear could
-     * otherwise free the live jar (and this string) before jmap_put reads it. */
-    char *csrf = ne_global_jar_get_copy("__csrf");
-    jmap *data = jmap_new();
-    jmap_put(data, "csrf_token", csrf ? csrf : "");
-    free(csrf);
-    char url[640];
-    snprintf(url, sizeof url, "%s/weapi/login/token/refresh", ne_api_base());
-    ne_resp *r = ne_call_weapi(url, data);
-    jmap_free(data);
-    return r;
+    return ne_call_login_refresh_eapi();
 }
 
 /* ══ artist family ════════════════════════════════════════════════════ */

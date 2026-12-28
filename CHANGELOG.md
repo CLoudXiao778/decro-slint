@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### 登录续期 eapi 修复
+
+- 修复 0.4.6 续期仍失效：0.4.6 调用 `/weapi/login/token/refresh`（weapi + `os=pc`），生产日志 30 次尝试全部返回 `HTTP 200 / code=200 / bizCode=400` 且 `Set-Cookie` 无新 `MUSIC_U`，未续期会话约 72 小时后服务端失效，导致试听与游客推荐；现改为 eapi 移动通道 `POST https://interface.music.163.com/eapi/login/token/refresh`（eapi 加密路径 `/api/login/token/refresh`，payload `{"e_r":false,"header":{...}}`，iPhone 身份与 URL 编码 Cookie），返回 `bizCode` 200 时轮换新 `MUSIC_U`
+- 修复续期请求污染持久 jar：不再在续期前调用 `ne_apply_request_strategy()` 写入 `os=pc`/伪造 `NMTID`；eapi 请求使用临时 iPhone 身份（`os=iPhone OS`、`osver=27.0`、`appver=9.6.20`、`channel=distribution`、稳定 `deviceId` 来自 jar `deviceId`/`sDeviceId`），仅从活 jar 快照取 `MUSIC_U`/`__csrf`/`MUSIC_A`/`NMTID`，保留线程局部延迟捕获 `Set-Cookie`、候选校验与 session/cookie epoch 原子提交
+- 修复 `account=null` 时因退避跳过续期：心跳/窗口恢复与启动恢复的 `account=null` 分支强制尝试一次续期（仍受 `REFRESH_LOCK`、前置条件与 epoch 守卫），普通定时/心跳继续遵守 6 小时间隔与 30 分钟/2 小时/6 小时退避
+- 修正协议事实与日志：更新 `docs/session-refresh.md` 与 `AGENTS.md` 的 eapi/weapi 结论（hana-music-api PR #147 / ADR-0007 实测 web 返回 `bizCode=400`、eapi 返回 `bizCode=200` 并轮换 `MUSIC_U`；不要把 Set-Cookie Max-Age 当实际有效期，未续期会话约 72 小时失效）；日志记录实际 eapi host/path、`bizCodeRaw`/`bizCodeType`（字符串/数字）与是否轮换新 `MUSIC_U`；新增 eapi 请求构造、字符串/数字 bizCode 分类、强制刷新绕过退避回归测试
+
 ## 0.4.6
 
 ### 登录续期彻底修复

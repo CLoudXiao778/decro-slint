@@ -148,8 +148,10 @@ ne_resp *ne_send_captcha(const char *phone, const char *countrycode);
 ne_resp *ne_login_cellphone_captcha(const char *phone, const char *captcha,
                                     const char *countrycode);
 
-/* LoginRefreshService — ApplyRequestStrategy + csrf from jar, weapi (create_weapi)
- * /weapi/login/token/refresh */
+/* LoginRefreshService — eapi POST https://interface.music.163.com/eapi/login/token/refresh
+ * with ephemeral iPhone identity/cookies built from the live jar snapshot
+ * (no os=pc/NMTID jar mutation). Web/weapi returns HTTP 200 bizCode=400 and
+ * never rotates MUSIC_U, so it must not be used. */
 ne_resp *ne_login_refresh(void);
 
 /* ── artist family ───────────────────────────────────────────────────── */
